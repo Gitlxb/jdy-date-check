@@ -29,3 +29,4 @@ docker-compose.yml
 Dockerfile
 Dockerfile.base
 部署说明.md
+.env.example
