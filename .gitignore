@@ -1,5 +1,6 @@
 # 敏感配置（含密钥，禁止提交）
 .env
+.env.example
 
 # Python 运行时产物
 __pycache__/
