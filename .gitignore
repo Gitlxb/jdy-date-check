@@ -1,0 +1,23 @@
+# 敏感配置（含密钥，禁止提交）
+.env
+
+# Python 运行时产物
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# 运行时缓存
+data/
+
+# 打包产物
+*.tgz
+
+# IDE / 编辑器
+.idea/
+.vscode/
+*.swp
+
+# 系统文件
+.DS_Store
+Thumbs.db
