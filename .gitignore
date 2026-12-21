@@ -21,3 +21,11 @@ data/
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 部署拓扑（不公开：域名/内网服务名/服务器路径）
+nginx-snippet.conf
+nginx/
+docker-compose.yml
+Dockerfile
+Dockerfile.base
+部署说明.md
