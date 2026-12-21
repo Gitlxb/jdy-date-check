@@ -29,6 +29,23 @@ CACHE_PATH = ROOT / "data" / "calendar_cache.json"
 HKO_URL = "https://www.hko.gov.hk/tc/gts/time/calendar/text/files/T{year}c.txt"
 BMCX_URL = "https://wannianrili.bmcx.com/jieri/"
 _EXCLUDED_EVENTS = frozenset({"世界儿童日"})
+
+# 需要发宣传图的事件白名单（业务固定清单，仅事件名、不含日期）。
+# bmcx 同步会拉 300+ 条，这里只保留白名单内的 84 个事件，其余杂项不写入日历。
+# 白名单内事件的当年日期由 bmcx 自动获取，每年无需手动维护。
+RECOGNIZED_EVENTS: frozenset[str] = frozenset({
+    "七七事变", "元旦", "小寒", "中国人民警察节", "大寒", "腊八节", "尾牙",
+    "立春", "北方小年", "祭灶节", "南方小年", "情人节", "除夕", "春节", "雨水",
+    "人日节", "元宵节", "惊蛰", "妇女节", "植树节", "消费者权益日", "春分", "龙抬头",
+    "愚人节", "清明", "上巳节", "谷雨", "世界地球日", "世界读书日", "劳动节", "青年节",
+    "立夏", "母亲节", "护士节", "小满", "芒种", "世界环境日", "端午节", "夏至", "父亲节",
+    "国际禁毒日", "香港回归纪念日", "建党节", "小暑", "七·七事变", "大暑", "入伏", "中伏",
+    "末伏", "建军节", "立秋", "日本投降日", "七夕情人节", "处暑", "中元节", "抗日战争胜利纪念日",
+    "白露", "教师节", "九·一八事变纪念日", "秋分", "丰收节", "中秋节", "烈士纪念日", "国庆节",
+    "寒露", "辛亥革命纪念日", "重阳节", "霜降", "抗美援朝纪念日", "台湾光复纪念日", "立冬",
+    "中国记者日", "寒衣节", "小雪", "下元节", "感恩节", "大雪", "国家公祭日", "澳门回归日",
+    "冬至", "平安夜", "圣诞节", "长津湖战役胜利日", "中国人力资源日",
+})
 MAX_BYTES = 2_000_000
 RETRY_AFTER_FAILURE_SECONDS = 6 * 3600
 _USER_AGENT = (
@@ -420,7 +437,11 @@ def sync_year(store: dict, year: int, timeout: float = 8.0) -> dict:
                             "lunar_festivals": len(lunar),
                         }
                     elif kind == "bmcx":
-                        events = {k: v for k, v in dict(data).items() if k not in _EXCLUDED_EVENTS}
+                        events = {
+                            k: v
+                            for k, v in dict(data).items()
+                            if k in RECOGNIZED_EVENTS and k not in _EXCLUDED_EVENTS
+                        }
                         merged = dict(yd.get("calendar_events") or {})
                         merged.update(events)
                         yd["calendar_events"] = merged

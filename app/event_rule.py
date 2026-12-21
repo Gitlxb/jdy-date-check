@@ -118,6 +118,8 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "重阳节": ("重阳节", "重阳"),
     "腊八节": ("腊八节", "腊八"),
     "小年": ("小年",),
+    "北方小年": ("北方小年", "小年"),
+    "南方小年": ("南方小年", "小年"),
     "除夕": ("除夕", "大年夜"),
     "妇女节": ("妇女节", "三八妇女节", "3·8妇女节", "国际劳动妇女节"),
     "植树节": ("植树节",),
@@ -179,6 +181,11 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "中伏": ("中伏", "二伏", "中伏天"),
     "末伏": ("末伏", "末伏天", "三伏末"),
     "清明": ("清明", "清明节气", "Qingming", "Qing Ming", "QING"),
+    # 补充纪念日（固定公历，发宣传图需要）
+    "澳门回归日": ("澳门回归日", "澳门回归", "澳门回归纪念日"),
+    "香港回归纪念日": ("香港回归纪念日", "香港回归", "香港回归日"),
+    "辛亥革命纪念日": ("辛亥革命纪念日", "辛亥革命"),
+    "台湾光复纪念日": ("台湾光复纪念日", "台湾光复"),
 }
 
 
@@ -258,6 +265,11 @@ def _sanfu_dates(year: int) -> dict[str, str]:
     solar = yd.get("solar_terms") or {}
     xz = solar.get("夏至")
     lq = solar.get("立秋")
+    if not xz or not lq:
+        # 回退：HKO 超时/无 solar_terms 时，从 calendar_events（bmcx 同步）取夏至/立秋
+        ce = yd.get("calendar_events") or {}
+        xz = xz or ce.get("夏至")
+        lq = lq or ce.get("立秋")
     if not xz or not lq:
         return {}
     try:
