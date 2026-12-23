@@ -37,8 +37,22 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("datecheck")
 
 
+class _DropHealthzAccessLog(logging.Filter):
+    """屏蔽 /healthz 的 uvicorn access 日志（Docker HEALTHCHECK 每 30s 刷屏）。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3:
+            if str(args[2]).split("?", 1)[0] == "/healthz":
+                return False
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
+
+
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261218-3"
+_RULE_VERSION = "event-calendar-20261222-5"
 
 
 @dataclass(frozen=True)
@@ -610,6 +624,9 @@ async def _check_one_local(
     official_share = is_official_share(blocks, selected, platform, width) or is_share_card(
         blocks, selected, width, height
     )
+    # 微博链接帖：正文仅“🔗 网页链接”（去掉标记后汉字 < 5）→ 即使日期合格也不通过
+    if platform == "weibo" and _weibo_link_only(_weibo_caption_local(blocks, selected, height)):
+        return index, "link_only", "", "", "", "微博仅分享链接，缺少正文文字", ""
 
     # 规则兜底：2026 + 12/07（不要求“24节气”字样）→ 仅当日期是节气日时反推事件
     if not event_hits and not official_share and selected is None:
@@ -650,6 +667,73 @@ async def _check_one_local(
     if not ok:
         return index, "date_rejected", selected_day.isoformat(), selected.hit.raw, "", reason, ""
     return index, "ok", selected_day.isoformat(), selected.hit.raw, "", "", ""
+
+
+_WEIBO_LINK_ONLY_MIN_HANZI = 5
+_HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_WEIBO_UI_NOISE_RE = re.compile(
+    r"^(?:公开|微博正文|发布于.*|来自.*|编辑于.*|.*还没有评论.*|.*快来抢首评.*|.*不错过博主.*|.*开启通知.*)$"
+)
+
+
+def _weibo_link_only(caption_text: str) -> bool:
+    """微博链接帖（正文含“网页链接”）去掉链接标记后汉字不足 5 个 → 仅链接、缺正文文案。"""
+    s = re.sub(r"\s+", "", caption_text or "")
+    if "网页链接" not in s:
+        return False
+    return len(_HANZI_RE.findall(s.replace("网页链接", ""))) < _WEIBO_LINK_ONLY_MIN_HANZI
+
+
+def _fmt_ui_markers(markers: list[dict[str, str]] | None) -> str:
+    """模型抽取的关键 UI 标记（kind:text:role）压缩为单行日志串。"""
+    parts = [
+        f"{m.get('kind', '?')}:{m.get('text', '')}:{m.get('role', '')}"[:60]
+        for m in (markers or [])[:8]
+    ]
+    return ",".join(parts) or "-"
+
+
+def _weibo_caption_local(
+    blocks: list[TextBlock] | tuple[TextBlock, ...],
+    selected: Any | None,
+    height: int,
+) -> str:
+    """本地 OCR 兜底：取微博日期行下方至操作栏之间的正文（剔除 UI 噪声）。"""
+    if not blocks:
+        return ""
+    start_y: float | None = None
+    if selected is not None and getattr(selected, "localized", False):
+        start_y = float(selected.y1) - 1.0
+    else:
+        for b in blocks:
+            if "微博正文" in re.sub(r"\s+", "", b.text or ""):
+                start_y = float(b.y1) - 1.0
+                break
+    if start_y is None:
+        return ""
+    bottom = float(height) * 0.85 if height > 0 else float("inf")
+    out: list[str] = []
+    for b in sorted(blocks, key=lambda x: (x.y0, x.x0)):
+        if b.y0 < start_y:
+            continue
+        if b.y0 >= bottom:
+            break
+        text = (b.text or "").strip()
+        compact = re.sub(r"\s+", "", text)
+        if not compact:
+            continue
+        # 操作栏/评论占位 = 正文结束
+        if (
+            re.fullmatch(r"(?:转发|评论|赞|收藏)\d*", compact)
+            or ("转发" in compact and "评论" in compact and "赞" in compact)
+            or "还没有评论" in compact
+            or "抢首评" in compact
+        ):
+            break
+        if _WEIBO_UI_NOISE_RE.match(compact):
+            continue
+        out.append(text)
+    return "\n".join(out)
 
 
 def _reason_text(status: str, msg: str) -> str:
@@ -736,7 +820,7 @@ async def _check_one_deepseek(
             t0 = time.perf_counter()
             ext = await get_vision_client().extract(data, deadline=deadline)
             logger.info(
-                "image=%d deepseek=%dms platform=%s official=%s post_date=%r events=%s poster_chars=%d",
+                "image=%d deepseek=%dms platform=%s official=%s post_date=%r events=%s poster_chars=%d link_icon=%s markers=%s",
                 index,
                 int((time.perf_counter() - t0) * 1000),
                 ext.platform,
@@ -744,6 +828,8 @@ async def _check_one_deepseek(
                 ext.post_date_text,
                 [e.get("name") for e in ext.events],
                 len(ext.poster_text),
+                ext.link_icon_present,
+                _fmt_ui_markers(ext.ui_markers),
             )
         except Exception as e:  # noqa: BLE001
             logger.exception("image %s deepseek extract failed", index)
@@ -780,6 +866,21 @@ async def _check_one_deepseek(
     official_share = bool(ext.is_official_share) or platform == "wechat_official"
     if platform is None and not official_share and combined:
         platform = detect_platform(combined)
+
+    # 微博/QQ空间链接帖：判定以正文文字为准（去"网页链接"后汉字 < 5 拦截）；
+    # 模型抽取的 link_icon_present / ui_markers 仅记录日志辅助，不参与拦截判定
+    if platform in ("weibo", "qzone"):
+        link_only = _weibo_link_only(ext.caption_text)
+        logger.info(
+            "image=%d link_only=%s link_icon=%s markers=%s",
+            index, link_only, ext.link_icon_present, _fmt_ui_markers(ext.ui_markers),
+        )
+        if link_only:
+            return index, "link_only", "", "", "", "仅分享链接，缺少正文文字", ""
+
+    # 代码兜底：微博/QQ空间正文带"网页链接"→ 视为公众号分享（走季度）
+    if not official_share and platform in ("weibo", "qzone") and "网页链接" in combined:
+        official_share = True
 
     post_hit = extract_first(ext.post_date_text, today=today) if ext.post_date_text else None
     today_iso = today.isoformat()
@@ -894,7 +995,6 @@ async def date_check(request: Request) -> JSONResponse:
     missed: list[int] = []
     failed_desc: list[str] = []
     has_error = False
-    has_reject = False
     first_date = ""
     first_text = ""
     first_event = ""
@@ -921,12 +1021,10 @@ async def date_check(request: Request) -> JSONResponse:
             failed_desc.append(detail)
         elif status == "event_mismatch":
             missed.append(idx)
-            has_reject = True
             items.append({"i": idx, "r": "未通过", "e": event_name, "msg": detail})
             failed_desc.append(detail)
-        elif status == "date_rejected":
+        elif status in ("date_rejected", "link_only"):
             missed.append(idx)
-            has_reject = True
             items.append({"i": idx, "r": "未通过", "msg": detail})
             failed_desc.append(detail)
         else:
@@ -944,10 +1042,8 @@ async def date_check(request: Request) -> JSONResponse:
         result = "部分通过"
     elif has_error:
         result = "异常"
-    elif has_reject:
-        result = "未通过"
     else:
-        result = "未识别"
+        result = "未通过"
 
     elapsed = int((time.perf_counter() - t0) * 1000)
     logger.info(

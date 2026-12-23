@@ -36,15 +36,20 @@ SYSTEM_PROMPT = """你是图片信息抽取器，只负责把图片中的文字�
   "relative_time_text": "页面仅显示相对时间时的原文，如 1分钟前 / 刚刚 / 2分钟前；没有则 null",
   "caption_text": "页面正文/文案原文（不含海报内文字）",
   "poster_text": "海报/图片内所有可辨认文字（含艺术字、英文、竖排、小字）",
-  "events": [{"name": "事件名称", "evidence": "图中可见的事件原文", "source": "caption|poster"}]
+  "events": [{"name": "事件名称", "evidence": "图中可见的事件原文", "source": "caption|poster"}],
+  "link_icon_present": true/false,
+  "ui_markers": [{"kind": "icon|emoji|symbol|text|button", "text": "可见文字或图标简述", "role": "link_marker|share_card|detail|action|other"}]
 }
 规则：
 1) events 只能列出属于“24节气、中国传统/公历节日、纪念日、三伏（初伏/中伏/末伏/入伏）、中国人力资源日”等日历事件、且在图中文案或海报里实际可见的事件名（中文艺术字或英文均可，如“小暑”“MAJOR SNOW”“九一八事变纪念日”“末伏”“QINGMING”“儿童节”）。禁止仅凭日期/常识反推；禁止把公司名、活动名、奖项名、普通文案当事件；没有就返回 []。
 2) post_date_text 只取页面 UI 显示的发布/发布时间，不要把海报内印刷的日期当作页面发布日期；若页面只有“几分钟前/刚刚/昨天/1小时前”等相对时间，post_date_text 为 null，把原文填到 relative_time_text。
 3) 发布/相对时间的 UI 位置：微博在顶部（“微博正文”下方）；微信朋友圈、小红书、抖音、快手、QQ空间均在内容左下角。请只在该位置读取发布/相对时间。
-4) platform 判定：顶部有“微博正文”→ weibo；顶部有“详情”且含“来源：<手机型号>”或时间带“今天 HH:MM”字样 → qzone（QQ空间；“空间状态为私密”为可选、公开时可能不显示，不作为必要特征）；顶部有“详情”且无手机型号来源、有“评论/发送”输入框 → wechat_moments；头像昵称+内容+左下角“X分钟前/刚刚”列表页 → wechat_moments；出现“公众号”或“服务号”字样，或左侧缩略图+右侧文章标题+下方时间的分享卡片（即使无“公众号/服务号”字样）→ wechat_official；左下角日期+“赞/抢首评/收藏/分享” → kuaishou；“留下你的想法”或“公开可见”或“编辑和权限设置” → xiaohongshu；“赞/评论/收藏/更多”+左下角相对时间 → douyin。
-5) is_official_share：服务号/公众号内容、或朋友圈里分享的公众号文章卡片（左侧缩略图+右侧文章标题+下方日期，即使没有“公众号/服务号”字样），返回 true；普通用户朋友圈动态返回 false。
-6) 不要遗漏海报里的文字；看不清的字段返回空字符串或 null，不要编造。"""
+4) platform 判定：顶部有“微博正文”→ weibo；顶部有“详情”且含“来源：<手机型号>”或时间带“今天 HH:MM”字样或底部“说点什么吧” → qzone（QQ空间；“空间状态为私密”为可选、公开时可能不显示，不作为必要特征）；顶部有“详情”且无手机型号来源、有“评论/发送”输入框 → wechat_moments；头像昵称+内容+左下角“X分钟前/刚刚”列表页 → wechat_moments；出现“公众号”或“服务号”字样，或左侧缩略图+右侧文章标题+下方时间的分享卡片（即使无“公众号/服务号”字样）→ wechat_official；左下角日期+“赞/抢首评/收藏/分享” → kuaishou；“留下你的想法”或“公开可见”或“编辑和权限设置” → xiaohongshu；“赞/评论/收藏/更多”+左下角相对时间 → douyin。
+5) is_official_share：服务号/公众号内容、朋友圈里分享的公众号文章卡片（左侧缩略图+右侧文章标题+下方日期，即使没有“公众号/服务号”字样）、或微博/QQ空间正文里分享的“网页链接”（正文末尾蓝色可点击的“网页链接”四字，微博通常带🔗图标、QQ空间不带），返回 true；普通用户朋友圈动态/说说/微博动态（正文无“网页链接”）返回 false。
+6) caption_text 必须原样保留页面正文文字（含“网页链接”四字与“🔗”图标，如有），不要改写、翻译、省略，也不要混入海报内文字。
+7) link_icon_present：页面上是否出现链条/回形针等“链接图标”（如 🔗 emoji 或小图标，常见于“网页链接”旁），有则 true；看不清或不确定时返回 false。
+8) ui_markers：只列出页面 UI 上的关键标记（最多 8 条，按出现顺序），不要逐条列普通正文句子：链接图标与“网页链接”文字、分享卡片（左侧缩略图+右侧标题）、页头（如“微博正文”“详情”）、底部操作按钮（如“转发/评论/赞”）、相对时间。每条三个字段：kind=icon（小图标/图形）|emoji（表情符号）|symbol（符号）|text（文字）|button（按钮）；text=可见文字原文（图标给简短描述，如“链接图标”）；role=link_marker（链接标记）|share_card（分享卡片）|detail（详情页）|action（操作按钮）|other。这些只是页面元素事实，绝对不要据此判断通过/不通过。
+9) 不要遗漏海报里的文字；看不清的字段返回空字符串或 null，不要编造。"""
 
 
 @dataclass
@@ -56,6 +61,8 @@ class VisionExtraction:
     caption_text: str = ""
     poster_text: str = ""
     events: list[dict[str, str]] = field(default_factory=list)
+    link_icon_present: bool = False
+    ui_markers: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +73,8 @@ class VisionExtraction:
             "caption_text": self.caption_text,
             "poster_text": self.poster_text,
             "events": self.events,
+            "link_icon_present": self.link_icon_present,
+            "ui_markers": self.ui_markers,
         }
 
     @classmethod
@@ -78,6 +87,8 @@ class VisionExtraction:
             caption_text=str(data.get("caption_text") or ""),
             poster_text=str(data.get("poster_text") or ""),
             events=[e for e in (data.get("events") or []) if isinstance(e, dict)],
+            link_icon_present=bool(data.get("link_icon_present")),
+            ui_markers=[m for m in (data.get("ui_markers") or []) if isinstance(m, dict)],
         )
 
 
@@ -182,6 +193,23 @@ def parse_extraction(content: str) -> VisionExtraction:
                 continue
             events.append({"name": name, "evidence": evidence, "source": source})
 
+    ui_markers: list[dict[str, str]] = []
+    raw_markers = data.get("ui_markers")
+    if isinstance(raw_markers, list):
+        for item in raw_markers[:12]:
+            if isinstance(item, str):
+                text = _clean_text(item, 80)
+                if text:
+                    ui_markers.append({"kind": "text", "text": text, "role": ""})
+                continue
+            if not isinstance(item, dict):
+                continue
+            kind = _clean_text(item.get("kind"), 16).lower()
+            text = _clean_text(item.get("text"), 80)
+            role = _clean_text(item.get("role"), 24)
+            if kind or text:
+                ui_markers.append({"kind": kind or "other", "text": text, "role": role})
+
     return VisionExtraction(
         platform=_normalize_platform(data.get("platform")),
         is_official_share=_parse_bool(data.get("is_official_share")),
@@ -190,6 +218,8 @@ def parse_extraction(content: str) -> VisionExtraction:
         caption_text=_clean_text(data.get("caption_text"), 3000),
         poster_text=_clean_text(data.get("poster_text"), 3000),
         events=events,
+        link_icon_present=_parse_bool(data.get("link_icon_present")),
+        ui_markers=ui_markers,
     )
 
 
