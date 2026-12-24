@@ -49,7 +49,7 @@ logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
 
 
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261223-6"
+_RULE_VERSION = "event-calendar-20261224-7"
 
 
 class VisionCache:
@@ -370,6 +370,44 @@ _HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _TIME_SIGNAL_RE = re.compile(r"(?:[01]?\d|2[0-3])\s*[:：]\s*[0-5]\d")
 # 页面日期类平台（UI 会显示发布日期）；抖音/小红书页面只有相对时间，不适用"平台发布日期"文案
 _PAGE_DATE_PLATFORMS = {"weibo", "kuaishou", "wechat_moments", "wechat", "wechat_official", "qzone"}
+# 快手/抖音纠偏专用 UI 标记：只来自 ui_markers（页面按钮/UI 文字），不扫正文/海报语义文本
+_KS_UI_MARKERS = ("作品列表", "抢首评", "看数据")
+_DY_UI_MARKERS = ("发布了作品", "更多", "1人赞过")
+_DY_UI_STRONG = ("发布了作品", "1人赞过")
+
+
+def _ui_marker_sig(markers: list[dict[str, str]] | None) -> str:
+    """把模型抽取的 ui_markers 文本拼成 UI 签名（仅页面 UI 标记，不含正文/海报文字）。"""
+    return " ".join(
+        str(m.get("text") or "").strip()
+        for m in (markers or [])
+        if str(m.get("text") or "").strip()
+    )
+
+
+def _correct_ks_dy_platform(
+    platform: str | None, ui_markers: list[dict[str, str]] | None
+) -> str | None:
+    """抖音/快手平台纠偏：只认 ui_markers 里的 UI 专属标记，不扫正文/海报文字。
+
+    - 仅当 platform 为 None / kuaishou / douyin 时介入，其它平台原样返回；
+    - 快手专属标记（作品列表/抢首评/看数据）优先；
+    - 抖音标记（发布了作品/更多/1人赞过）：platform=None 时只认强标记
+      （发布了作品/1人赞过），避免其它平台的"更多"等 UI 文字误判为抖音；
+    - 无 UI 标记或无结论时原样返回，由后续 detect_platform(combined) 兜底。
+    """
+    if platform not in (None, "kuaishou", "douyin"):
+        return platform
+    ui_sig = _ui_marker_sig(ui_markers)
+    if not ui_sig:
+        return platform
+    if any(k in ui_sig for k in _KS_UI_MARKERS):
+        return "kuaishou"
+    if any(k in ui_sig for k in _DY_UI_MARKERS):
+        if platform is None and not any(k in ui_sig for k in _DY_UI_STRONG):
+            return platform
+        return "douyin"
+    return platform
 
 
 def _weibo_link_only(caption_text: str) -> bool:
@@ -486,7 +524,7 @@ async def _check_one_deepseek(
             )
         except Exception as e:  # noqa: BLE001
             logger.exception("image %s deepseek extract failed", index)
-            return index, "error", "", "", f"deepseek: {e}", "AI 识别失败", ""
+            return index, "error", "", "", f"deepseek: {e}", "识别失败", ""
         await vision_cache.set(key, ext.to_dict())
 
     combined = "\n".join(
@@ -517,17 +555,10 @@ async def _check_one_deepseek(
 
     platform = _model_platform(ext.platform)
     official_share = bool(ext.is_official_share) or platform == "wechat_official"
+    # 抖音/快手纠偏：只认 ui_markers 的 UI 专属标记（不扫正文/海报文字，避免"更多/公开/抢首评"等普通词误纠）
+    platform = _correct_ks_dy_platform(platform, ext.ui_markers)
     if platform is None and not official_share and combined:
         platform = detect_platform(combined)
-
-    # 平台纠正：模型偶尔把抖音详情页判成快手（按钮相似）；按「抢首评/作品列表」vs「更多/公开/发布了作品」兜底
-    _sig = combined + " " + " ".join(str(m.get("text") or "") for m in (ext.ui_markers or []))
-    if platform == "kuaishou" and not any(k in _sig for k in ("抢首评", "作品列表")) and any(
-        k in _sig for k in ("更多", "公开", "发布了作品")
-    ):
-        platform = "douyin"
-    elif platform == "douyin" and any(k in _sig for k in ("抢首评", "作品列表")):
-        platform = "kuaishou"
 
     # 微博/QQ空间链接帖：判定以正文文字为准（去"网页链接"后汉字 < 5 拦截）；
     # 模型抽取的 link_icon_present / ui_markers 仅记录日志辅助，不参与拦截判定
