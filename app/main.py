@@ -22,15 +22,12 @@ from .date_rule import extract_first
 from .deepseek_vision import DeepSeekError, DeepSeekVisionClient, VisionExtraction
 from .event_rule import EventHit, detect_events
 from .fetcher import DownloadError, download_image
-from .ocr import OcrEngine, TextBlock, detect_poster_bbox
+from .ocr import TextBlock
 from .platform_date import (
     check_quarter,
-    collect_candidates,
     detect_platform,
     infer_year_bare_dates,
-    is_official_share,
-    is_share_card,
-    select_date,
+    quarter_bounds,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -52,52 +49,7 @@ logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
 
 
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261222-5"
-
-
-@dataclass(frozen=True)
-class _CacheEntry:
-    """只缓存 OCR 提取事实，不缓存与当天相关的通过/拦截结论。"""
-
-    blocks: tuple[TextBlock, ...]
-    width: int
-    height: int
-    events: tuple[EventHit, ...]
-    expire_at: float
-
-
-class ResultCache:
-    def __init__(self, ttl: int, max_entries: int) -> None:
-        self._ttl = ttl
-        self._max = max_entries
-        self._data: dict[str, _CacheEntry] = {}
-
-    def get(self, key: str) -> _CacheEntry | None:
-        e = self._data.get(key)
-        if e is None:
-            return None
-        if e.expire_at < time.time():
-            self._data.pop(key, None)
-            return None
-        return e
-
-    def set(
-        self,
-        key: str,
-        blocks: tuple[TextBlock, ...],
-        width: int,
-        height: int,
-        events: tuple[EventHit, ...],
-    ) -> None:
-        if self._ttl <= 0 or self._max <= 0:
-            return
-        if len(self._data) >= self._max:
-            for k in list(self._data)[: max(1, self._max // 10)]:
-                self._data.pop(k, None)
-        self._data[key] = _CacheEntry(blocks, width, height, events, time.time() + self._ttl)
-
-    def clear(self) -> None:
-        self._data.clear()
+_RULE_VERSION = "event-calendar-20261223-6"
 
 
 class VisionCache:
@@ -130,7 +82,6 @@ class VisionCache:
         self._data.clear()
 
 
-cache = ResultCache(settings.cache_ttl_seconds, settings.cache_max_entries)
 vision_cache = VisionCache(settings.cache_ttl_seconds, settings.cache_max_entries)
 _calendar_guard = asyncio.Lock()
 _vision_client: DeepSeekVisionClient | None = None
@@ -154,26 +105,6 @@ def _cache_key(url: str, year: int) -> str:
     return hashlib.sha1(f"{_RULE_VERSION}|{year}|{url}".encode("utf-8")).hexdigest()
 
 
-_engine: OcrEngine | None = None
-
-
-def get_engine() -> OcrEngine:
-    global _engine
-    if _engine is None:
-        _engine = OcrEngine(
-            min_score=settings.ocr_min_score,
-            concurrency=settings.ocr_concurrency,
-            det_limit_side_len=settings.ocr_det_limit_side_len,
-            second_det_limit_side_len=settings.ocr_second_det_limit_side_len,
-            intra_op_num_threads=settings.ocr_intra_threads,
-            det_model_type=settings.ocr_det_model_type,
-            rec_model_type=settings.ocr_rec_model_type,
-            ocr_version=settings.ocr_version,
-            model_root_dir=settings.ocr_model_root_dir,
-        )
-    return _engine
-
-
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     store = calendar_sync.load_store()
@@ -191,7 +122,6 @@ async def lifespan(_: FastAPI):
             )
             if store is not before:
                 event_rule.update_calendar(store)
-                cache.clear()
                 vision_cache.clear()
             logger.info("日历同步检查完成 years=%s sources=%s",
                         event_rule.loaded_years(),
@@ -214,16 +144,7 @@ async def lifespan(_: FastAPI):
                 settings.deepseek_max_concurrency,
             )
     else:
-        logger.info("识别模式=local（本地 RapidOCR）")
-        if settings.api_token:
-            try:
-                engine = await asyncio.to_thread(get_engine)
-                warmup = getattr(engine, "warmup", None)
-                if callable(warmup):
-                    await asyncio.to_thread(warmup)
-                logger.info("OCR 引擎预热完成（含推理）")
-            except Exception:  # noqa: BLE001
-                logger.exception("OCR 引擎预热失败（首次请求时仍会重试加载）")
+        logger.warning("识别模式=local 已移除，仅支持 deepseek；当前 mode=%s", mode)
     yield
 
 
@@ -301,57 +222,9 @@ async def _ensure_current_year(today: date) -> None:
             return
         if store is not before:
             event_rule.update_calendar(store)
-            cache.clear()
             vision_cache.clear()
             logger.info("按需同步日历完成 year=%s sources=%s",
                         today.year, list((store.get("source_status") or {}).keys()))
-
-
-def _merge_blocks(base: list[TextBlock], extra: list[TextBlock]) -> list[TextBlock]:
-    seen = {(b.text, round(b.x0), round(b.y0)) for b in base}
-    out = list(base)
-    for b in extra:
-        key = (b.text, round(b.x0), round(b.y0))
-        if key not in seen:
-            seen.add(key)
-            out.append(b)
-    return out
-
-
-def _spatial_texts(blocks: list[TextBlock]) -> list[str]:
-    """按 bbox 做行/列聚类拼接，恢复被 OCR 拆成单字块/竖排的连续短语。"""
-    out: list[str] = []
-    for axis in ("row", "col"):
-        if axis == "row":
-            items = sorted(blocks, key=lambda b: (b.y0, b.x0))
-        else:
-            items = sorted(blocks, key=lambda b: (b.x0, b.y0))
-        clusters: list[list[TextBlock]] = []
-        for b in items:
-            placed = False
-            for cl in clusters:
-                last = cl[-1]
-                if axis == "row":
-                    span = max(1.0, min(b.y1 - b.y0, last.y1 - last.y0))
-                    overlap = min(b.y1, last.y1) - max(b.y0, last.y0)
-                else:
-                    span = max(1.0, min(b.x1 - b.x0, last.x1 - last.x0))
-                    overlap = min(b.x1, last.x1) - max(b.x0, last.x0)
-                if overlap >= 0.3 * span:
-                    cl.append(b)
-                    placed = True
-                    break
-            if not placed:
-                clusters.append([b])
-        for cl in clusters:
-            if len(cl) < 2:
-                continue
-            if axis == "row":
-                cl.sort(key=lambda b: b.x0)
-            else:
-                cl.sort(key=lambda b: b.y0)
-            out.append("".join(b.text for b in cl))
-    return out
 
 
 def _detect_event_hits(blocks: list[TextBlock], today: date) -> list[EventHit]:
@@ -368,11 +241,6 @@ def _detect_event_hits(blocks: list[TextBlock], today: date) -> list[EventHit]:
         _add(detect_events(b.text, today=today))
     if not hits:
         _add(detect_events("\n".join(b.text for b in blocks), today=today))
-    if not hits:
-        for txt in _spatial_texts(blocks):
-            _add(detect_events(txt, today=today))
-            if hits:
-                break
     return hits
 
 
@@ -411,269 +279,10 @@ def _infer_bare_solar_event(blocks: list[TextBlock], today: date) -> EventHit | 
     return EventHit(name, d.isoformat(), "solar_term", f"date:{d.isoformat()}")
 
 
-async def _second_ocr_blocks(
-    engine: OcrEngine,
-    data: bytes,
-    blocks: list[TextBlock],
-    platform: str | None,
-    selected: Any = None,
-    width: int = 0,
-    height: int = 0,
-    deadline: float = 0.0,
-    min_remain: float = 0.0,
-    event_check: Any = None,
-) -> list[TextBlock]:
-    """对海报区域做高分辨率二次 OCR（事件词复查）。
-
-    - 使用 high_res 引擎（检测长边 1280），避免 upscale 又被 736 压回；
-    - 微信详情/朋友圈：先宽裁（日期块上方），若仍无事件再用“海报紧框”中等区域高倍放大
-      （缩略图小海报只有紧框+高分辨率才读得出“12/07”“大雪/MAJOR SNOW”等）；
-    - 其他平台按版面裁海报区；独立海报整图高分辨率再识别；
-    - 每张裁剪之间检查剩余预算，`event_check(out)` 为真（已命中事件）时提前停止。
-    """
-    crops: list[tuple[tuple[float, float, float, float], float]] = []
-    target = max(640, int(getattr(engine, "second_det_limit_side_len", 1280) or 1280))
-
-    def _auto_scale(crop: tuple[float, float, float, float]) -> float:
-        cw = max(1.0, (crop[2] - crop[0]) * max(1, width))
-        ch = max(1.0, (crop[3] - crop[1]) * max(1, height))
-        return min(4.0, max(1.0, target / max(cw, ch)))
-
-    if platform == "wechat":
-        # 1) 海报矩形定位（白底截图找最大非背景矩形）：紧裁 + 动态放大到检测长边
-        bbox = detect_poster_bbox(data)
-        if bbox is not None:
-            bx0, by0, bx1, by1 = bbox
-            mx, my = (bx1 - bx0) * 0.06, (by1 - by0) * 0.04
-            pc = (max(0.0, bx0 - mx), max(0.0, by0 - my), min(1.0, bx1 + mx), min(1.0, by1 + my))
-            crops.append((pc, _auto_scale(pc)))
-        # 2) 发布日期块上方整块海报区（兜底，覆盖未检出矩形/超长海报）
-        if selected is not None and height > 0 and getattr(selected, "y0", 0) > 0.2 * height:
-            y1 = min(0.95, max(0.25, selected.y0 / height - 0.004))
-            bc = (0.0, 0.08, 0.72, y1)
-            crops.append((bc, _auto_scale(bc)))
-            crops.append(((0.04, max(0.10, y1 - 0.27), 0.58, y1), _auto_scale((0.04, max(0.10, y1 - 0.27), 0.58, y1))))
-        else:
-            bc = (0.0, 0.08, 0.72, 0.75)
-            crops.append((bc, _auto_scale(bc)))
-    elif platform == "weibo":
-        c = (0.0, 0.10, 1.0, 0.80)
-        crops = [(c, _auto_scale(c))]
-    elif platform == "xiaohongshu":
-        c = (0.0, 0.06, 1.0, 0.80)
-        crops = [(c, _auto_scale(c))]
-    elif platform == "douyin":
-        c = (0.02, 0.06, 0.98, 0.85)
-        crops = [(c, _auto_scale(c))]
-    else:
-        c = (0.0, 0.0, 1.0, 1.0)
-        crops = [(c, _auto_scale(c))]
-    # 去重（bbox 与固定裁剪可能重合）
-    seen_crops: set[tuple[int, int, int, int]] = set()
-    uniq_crops: list[tuple[tuple[float, float, float, float], float]] = []
-    for crop, sc in crops:
-        key = tuple(int(v * 1000) for v in crop)
-        if key in seen_crops:
-            continue
-        seen_crops.add(key)
-        uniq_crops.append((crop, sc))
-
-    out = list(blocks)
-    for i, (crop, scale) in enumerate(uniq_crops):
-        if deadline and i > 0 and deadline - time.perf_counter() < min_remain:
-            logger.info("skip extra poster crop crop=%s: remaining < %.1fs", crop, min_remain)
-            break
-        try:
-            extra, _, _ = await asyncio.to_thread(
-                engine.extract_blocks,
-                data,
-                crop=crop,
-                upscale=scale,
-                enhance=True,
-                min_score=0.15,
-                high_res=True,
-            )
-            out = _merge_blocks(out, extra)
-        except Exception:  # noqa: BLE001
-            logger.warning("poster second ocr failed crop=%s scale=%s", crop, scale)
-        if event_check is not None:
-            try:
-                if event_check(out):
-                    break
-            except Exception:  # noqa: BLE001
-                pass
-    return out
-
-
-async def _check_one_local(
-    index: int, url: str, today: date, deadline: float
-) -> tuple[int, str, str, str, str, str, str]:
-    """返回 (index, status, date, text, msg, detail, event_name)。
-
-    status ∈ ok / nodate / event_mismatch / date_rejected / error。
-    事件规则：OCR 命中事件词 → 事件日期必须等于今天。
-    普通规则：按平台 UI 区域取“发布日期” → 必须在当前季度且不晚于今天。
-    """
-    key = _cache_key(url, today.year)
-    cached = cache.get(key)
-    if cached is not None:
-        blocks = list(cached.blocks)
-        width, height = cached.width, cached.height
-        event_hits = list(cached.events)
-    else:
-        t_dl = time.perf_counter()
-        try:
-            data = await download_image(
-                url,
-                timeout=settings.image_timeout_seconds,
-                max_bytes=settings.max_image_bytes,
-                allow_private=settings.allow_private_hosts,
-            )
-            engine = get_engine()
-            t_ocr = time.perf_counter()
-            blocks, width, height = await asyncio.to_thread(engine.extract_blocks, data)
-            logger.info(
-                "image=%d download=%dms first_ocr=%dms blocks=%d",
-                index,
-                int((t_ocr - t_dl) * 1000),
-                int((time.perf_counter() - t_ocr) * 1000),
-                len(blocks),
-            )
-        except DownloadError as e:
-            return index, "error", "", "", f"download: {e}", "图片下载失败", ""
-        except Exception as e:  # noqa: BLE001
-            logger.exception("image %s ocr failed", index)
-            return index, "error", "", "", f"ocr: {e}", "识别异常", ""
-
-        min_remain = settings.ocr_stage_min_remaining_seconds
-
-        # 抖音：整图没读到左下角日期时，裁剪左下区域二次识别（剩余预算不足则跳过）
-        all_text = "\n".join(b.text for b in blocks)
-        if detect_platform(all_text) == "douyin":
-            pre = collect_candidates(blocks, today)
-            if select_date(pre, width, height, "douyin") is None:
-                if deadline - time.perf_counter() < min_remain:
-                    logger.info("image=%d skip douyin crop: remaining < %.1fs", index, min_remain)
-                else:
-                    try:
-                        t_crop = time.perf_counter()
-                        crop_blocks, _, _ = await asyncio.to_thread(
-                            engine.extract_blocks, data, (0.0, 0.55, 0.62, 1.0)
-                        )
-                        blocks = _merge_blocks(blocks, crop_blocks)
-                        logger.info(
-                            "image=%d douyin_crop=%dms extra=%d",
-                            index, int((time.perf_counter() - t_crop) * 1000), len(crop_blocks),
-                        )
-                    except Exception:  # noqa: BLE001
-                        logger.warning("douyin bottom-left crop ocr failed image=%s", index)
-
-        event_hits = _detect_event_hits(blocks, today)
-        all_text = "\n".join(b.text for b in blocks)
-        platform_pre = detect_platform(all_text)
-        selected_pre = select_date(collect_candidates(blocks, today), width, height, platform_pre)
-        official_pre = is_official_share(blocks, selected_pre, platform_pre, width) or is_share_card(
-            blocks, selected_pre, width, height
-        )
-        # 节气海报窄兜底（首遍 OCR 已见“节气”字样 + 2026 + M/D 且该日是节气）
-        if not event_hits and not official_pre:
-            marked = _infer_marked_solar_event(blocks, today)
-            if marked is not None:
-                event_hits = [marked]
-        bare_pre = None
-        if not event_hits and not official_pre and selected_pre is None:
-            bare_pre = _infer_bare_solar_event(blocks, today)
-        # 事件词优先级高于平台日期：只要首遍未命中事件且非服务号/分享卡片豁免，
-        # 即使已取到日期/未识别出平台，也要对海报区域做高分辨率二次 OCR 复查事件词
-        need_second = not event_hits and not official_pre and bare_pre is None
-        if need_second:
-            if deadline - time.perf_counter() < min_remain:
-                logger.info("image=%d skip second ocr: remaining < %.1fs", index, min_remain)
-            else:
-                t_second = time.perf_counter()
-                blocks = await _second_ocr_blocks(
-                    engine,
-                    data,
-                    blocks,
-                    platform_pre,
-                    selected_pre,
-                    width,
-                    height,
-                    deadline=deadline,
-                    min_remain=min_remain,
-                    event_check=lambda bs: bool(_detect_event_hits(bs, today))
-                    or _infer_marked_solar_event(bs, today) is not None,
-                )
-                event_hits = _detect_event_hits(blocks, today)
-                if not event_hits:
-                    marked = _infer_marked_solar_event(blocks, today)
-                    if marked is not None:
-                        event_hits = [marked]
-                logger.info(
-                    "image=%d second_ocr=%dms blocks=%d events=%d",
-                    index, int((time.perf_counter() - t_second) * 1000), len(blocks), len(event_hits),
-                )
-        cache.set(key, tuple(blocks), width, height, tuple(event_hits))
-
-    all_text = "\n".join(b.text for b in blocks)
-    platform = detect_platform(all_text)
-    candidates = collect_candidates(blocks, today)
-    selected = select_date(candidates, width, height, platform)
-    # 朋友圈/微信详情：日期后方同行出现“服务号/公众号” → 官方账号分享，
-    # 忽略正文/卡片中的事件词，只按发布日期走季度规则。
-    official_share = is_official_share(blocks, selected, platform, width) or is_share_card(
-        blocks, selected, width, height
-    )
-    # 微博链接帖：正文仅“🔗 网页链接”（去掉标记后汉字 < 5）→ 即使日期合格也不通过
-    if platform == "weibo" and _weibo_link_only(_weibo_caption_local(blocks, selected, height)):
-        return index, "link_only", "", "", "", "微博仅分享链接，缺少正文文字", ""
-
-    # 规则兜底：2026 + 12/07（不要求“24节气”字样）→ 仅当日期是节气日时反推事件
-    if not event_hits and not official_share and selected is None:
-        bare = _infer_bare_solar_event(blocks, today)
-        if bare is not None:
-            event_hits = [bare]
-
-    today_iso = today.isoformat()
-    if event_hits and not official_share:
-        bad = [h for h in event_hits if h.date != today_iso]
-        if bad:
-            bad_desc = "、".join(f"{h.name}（{h.date[5:]}）" for h in bad)
-            return (
-                index,
-                "event_mismatch",
-                "",
-                "",
-                f"event:{bad_desc}|today:{today_iso}",
-                f"{bad_desc} 非当天，今天 {today_iso[5:]}",
-                ",".join(h.name for h in bad),
-            )
-        good = event_hits[0]
-        return index, "ok", good.date, good.alias, "", "", good.name
-
-    # 普通图片（含服务号/公众号分享）：仅按日期与当前季度判断。
-    if selected is None:
-        if platform is not None:
-            detail = "未识别到平台发布日期（须显示明确日期）"
-        else:
-            detail = "未识别到日期或当天事件"
-        return index, "nodate", "", "", "", detail, ""
-
-    try:
-        selected_day = date.fromisoformat(selected.hit.normalized)
-    except ValueError:
-        return index, "nodate", "", "", "", "日期解析失败", ""
-    ok, reason = check_quarter(selected_day, today)
-    if not ok:
-        return index, "date_rejected", selected_day.isoformat(), selected.hit.raw, "", reason, ""
-    return index, "ok", selected_day.isoformat(), selected.hit.raw, "", "", ""
-
-
 _WEIBO_LINK_ONLY_MIN_HANZI = 5
 _HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
-_WEIBO_UI_NOISE_RE = re.compile(
-    r"^(?:公开|微博正文|发布于.*|来自.*|编辑于.*|.*还没有评论.*|.*快来抢首评.*|.*不错过博主.*|.*开启通知.*)$"
-)
+# 时分信号（HH:MM）：微信当天显示"14:20"、QQ显示"今天14:20"，用于季度末放行判断
+_TIME_SIGNAL_RE = re.compile(r"(?:[01]?\d|2[0-3])\s*[:：]\s*[0-5]\d")
 
 
 def _weibo_link_only(caption_text: str) -> bool:
@@ -691,49 +300,6 @@ def _fmt_ui_markers(markers: list[dict[str, str]] | None) -> str:
         for m in (markers or [])[:8]
     ]
     return ",".join(parts) or "-"
-
-
-def _weibo_caption_local(
-    blocks: list[TextBlock] | tuple[TextBlock, ...],
-    selected: Any | None,
-    height: int,
-) -> str:
-    """本地 OCR 兜底：取微博日期行下方至操作栏之间的正文（剔除 UI 噪声）。"""
-    if not blocks:
-        return ""
-    start_y: float | None = None
-    if selected is not None and getattr(selected, "localized", False):
-        start_y = float(selected.y1) - 1.0
-    else:
-        for b in blocks:
-            if "微博正文" in re.sub(r"\s+", "", b.text or ""):
-                start_y = float(b.y1) - 1.0
-                break
-    if start_y is None:
-        return ""
-    bottom = float(height) * 0.85 if height > 0 else float("inf")
-    out: list[str] = []
-    for b in sorted(blocks, key=lambda x: (x.y0, x.x0)):
-        if b.y0 < start_y:
-            continue
-        if b.y0 >= bottom:
-            break
-        text = (b.text or "").strip()
-        compact = re.sub(r"\s+", "", text)
-        if not compact:
-            continue
-        # 操作栏/评论占位 = 正文结束
-        if (
-            re.fullmatch(r"(?:转发|评论|赞|收藏)\d*", compact)
-            or ("转发" in compact and "评论" in compact and "赞" in compact)
-            or "还没有评论" in compact
-            or "抢首评" in compact
-        ):
-            break
-        if _WEIBO_UI_NOISE_RE.match(compact):
-            continue
-        out.append(text)
-    return "\n".join(out)
 
 
 def _reason_text(status: str, msg: str) -> str:
@@ -913,6 +479,14 @@ async def _check_one_deepseek(
 
     # 普通图片（含服务号/公众号/分享卡片）：按页面发布日期走季度规则
     if post_hit is None:
+        # 季度最后一天 + 页面有时分信号（当天发布）→ 次日跨季度无法通过 → 当天直接放行
+        _start, q_end = quarter_bounds(today)
+        has_time_signal = bool(
+            _TIME_SIGNAL_RE.search(ext.post_date_text or "")
+            or _TIME_SIGNAL_RE.search(ext.relative_time_text or "")
+        )
+        if today == q_end and has_time_signal:
+            return index, "ok", today_iso, ext.post_date_text or "", "", "", ""
         if platform is not None:
             detail = "未识别到平台发布日期（须显示明确日期）"
         else:
@@ -931,10 +505,7 @@ async def _check_one_deepseek(
 async def _check_one(
     index: int, url: str, today: date, deadline: float
 ) -> tuple[int, str, str, str, str, str, str]:
-    mode = (settings.recognizer_mode or "deepseek").lower()
-    if mode == "deepseek":
-        return await _check_one_deepseek(index, url, today, deadline)
-    return await _check_one_local(index, url, today, deadline)
+    return await _check_one_deepseek(index, url, today, deadline)
 
 
 @app.post("/date-check")
@@ -1072,7 +643,6 @@ async def healthz() -> dict:
     today = date.today()
     return {
         "status": "ok",
-        "ocr_loaded": _engine is not None,
         "token_configured": bool(settings.api_token),
         "recognizer_mode": (settings.recognizer_mode or "deepseek").lower(),
         "deepseek_key_configured": bool(settings.deepseek_api_key),
