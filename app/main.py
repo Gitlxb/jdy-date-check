@@ -53,14 +53,61 @@ _RULE_VERSION = "event-calendar-20261223-6"
 
 
 class VisionCache:
-    """缓存 DeepSeek 信息抽取结果（只缓存事实，不缓存当天结论）。"""
+    """缓存 DeepSeek 信息抽取结果（只缓存事实，不缓存当天结论）。
 
-    def __init__(self, ttl: int, max_entries: int) -> None:
+    配置 REDIS_URL 时用 Redis 跨 worker 共享；未配置或连接失败时退回进程内内存缓存。
+    """
+
+    _PREFIX = "jdy:vision:"
+    _EMPTY_TTL = 60
+
+    def __init__(self, ttl: int, max_entries: int, redis_url: str = "") -> None:
         self._ttl = ttl
         self._max = max_entries
         self._data: dict[str, tuple[float, dict]] = {}
+        self._redis_url = (redis_url or "").strip()
+        self._redis: Any = None
 
-    def get(self, key: str) -> dict | None:
+    async def _client(self) -> Any:
+        if not self._redis_url:
+            return None
+        if self._redis is None:
+            try:
+                import redis.asyncio as aioredis
+            except Exception:  # noqa: BLE001
+                logger.warning("redis 依赖未安装，VisionCache 退回进程内内存缓存")
+                self._redis_url = ""
+                return None
+            try:
+                client = aioredis.from_url(
+                    self._redis_url,
+                    encoding="utf-8",
+                    decode_responses=True,
+                    socket_connect_timeout=1.0,
+                    socket_timeout=1.0,
+                )
+                await client.ping()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Redis 连接失败（%s），VisionCache 退回进程内内存缓存", e)
+                self._redis_url = ""
+                return None
+            self._redis = client
+            logger.info("VisionCache 使用 Redis 共享缓存")
+        return self._redis
+
+    async def get(self, key: str) -> dict | None:
+        client = await self._client()
+        if client is not None:
+            try:
+                raw = await client.get(self._PREFIX + key)
+                if raw:
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8", "replace")
+                    val = json.loads(raw)
+                    if isinstance(val, dict):
+                        return val
+            except Exception as e:  # noqa: BLE001
+                logger.warning("vision_cache redis get 失败: %s", e)
         item = self._data.get(key)
         if item is None:
             return None
@@ -70,19 +117,51 @@ class VisionCache:
             return None
         return payload
 
-    def set(self, key: str, payload: dict) -> None:
+    async def set(self, key: str, payload: dict) -> None:
         if self._ttl <= 0 or self._max <= 0:
             return
+        ttl = self._ttl
+        # 空抽取结果（无事件/无日期/无相对时间）短缓存，避免把一次模型漏读固化 10 分钟
+        if not (
+            payload.get("events")
+            or payload.get("post_date_text")
+            or payload.get("relative_time_text")
+        ):
+            ttl = min(ttl, self._EMPTY_TTL)
+        client = await self._client()
+        if client is not None:
+            try:
+                await client.setex(
+                    self._PREFIX + key,
+                    ttl,
+                    json.dumps(payload, ensure_ascii=False),
+                )
+                return
+            except Exception as e:  # noqa: BLE001
+                logger.warning("vision_cache redis set 失败: %s", e)
         if len(self._data) >= self._max:
             for k in list(self._data)[: max(1, self._max // 10)]:
                 self._data.pop(k, None)
-        self._data[key] = (time.time() + self._ttl, payload)
+        self._data[key] = (time.time() + ttl, payload)
 
-    def clear(self) -> None:
+    async def clear(self) -> None:
+        # 抽取事实与日历无关；Redis 侧交给 TTL 过期，不清空共享库
         self._data.clear()
 
+    async def aclose(self) -> None:
+        client, self._redis = self._redis, None
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
 
-vision_cache = VisionCache(settings.cache_ttl_seconds, settings.cache_max_entries)
+
+vision_cache = VisionCache(
+    settings.cache_ttl_seconds,
+    settings.cache_max_entries,
+    getattr(settings, "redis_url", ""),
+)
 _calendar_guard = asyncio.Lock()
 _vision_client: DeepSeekVisionClient | None = None
 
@@ -122,7 +201,7 @@ async def lifespan(_: FastAPI):
             )
             if store is not before:
                 event_rule.update_calendar(store)
-                vision_cache.clear()
+                await vision_cache.clear()
             logger.info("日历同步检查完成 years=%s sources=%s",
                         event_rule.loaded_years(),
                         list((store.get("source_status") or {}).keys()))
@@ -145,7 +224,13 @@ async def lifespan(_: FastAPI):
             )
     else:
         logger.warning("识别模式=local 已移除，仅支持 deepseek；当前 mode=%s", mode)
-    yield
+    try:
+        yield
+    finally:
+        client = _vision_client
+        if client is not None:
+            await client.aclose()
+        await vision_cache.aclose()
 
 
 app = FastAPI(title="jdy-date-check", lifespan=lifespan)
@@ -222,7 +307,7 @@ async def _ensure_current_year(today: date) -> None:
             return
         if store is not before:
             event_rule.update_calendar(store)
-            vision_cache.clear()
+            await vision_cache.clear()
             logger.info("按需同步日历完成 year=%s sources=%s",
                         today.year, list((store.get("source_status") or {}).keys()))
 
@@ -283,6 +368,8 @@ _WEIBO_LINK_ONLY_MIN_HANZI = 5
 _HANZI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 # 时分信号（HH:MM）：微信当天显示"14:20"、QQ显示"今天14:20"，用于季度末放行判断
 _TIME_SIGNAL_RE = re.compile(r"(?:[01]?\d|2[0-3])\s*[:：]\s*[0-5]\d")
+# 页面日期类平台（UI 会显示发布日期）；抖音/小红书页面只有相对时间，不适用"平台发布日期"文案
+_PAGE_DATE_PLATFORMS = {"weibo", "kuaishou", "wechat_moments", "wechat", "wechat_official", "qzone"}
 
 
 def _weibo_link_only(caption_text: str) -> bool:
@@ -369,7 +456,7 @@ async def _check_one_deepseek(
     返回格式与本地模式一致：(index, status, date, text, msg, detail, event_name)。
     """
     key = _cache_key(url, today.year)
-    cached = vision_cache.get(key)
+    cached = await vision_cache.get(key)
     if cached is not None:
         ext = VisionExtraction.from_dict(cached)
     else:
@@ -400,7 +487,7 @@ async def _check_one_deepseek(
         except Exception as e:  # noqa: BLE001
             logger.exception("image %s deepseek extract failed", index)
             return index, "error", "", "", f"deepseek: {e}", "AI 识别失败", ""
-        vision_cache.set(key, ext.to_dict())
+        await vision_cache.set(key, ext.to_dict())
 
     combined = "\n".join(
         x for x in (ext.caption_text, ext.poster_text, ext.post_date_text) if x
@@ -432,6 +519,15 @@ async def _check_one_deepseek(
     official_share = bool(ext.is_official_share) or platform == "wechat_official"
     if platform is None and not official_share and combined:
         platform = detect_platform(combined)
+
+    # 平台纠正：模型偶尔把抖音详情页判成快手（按钮相似）；按「抢首评/作品列表」vs「更多/公开/发布了作品」兜底
+    _sig = combined + " " + " ".join(str(m.get("text") or "") for m in (ext.ui_markers or []))
+    if platform == "kuaishou" and not any(k in _sig for k in ("抢首评", "作品列表")) and any(
+        k in _sig for k in ("更多", "公开", "发布了作品")
+    ):
+        platform = "douyin"
+    elif platform == "douyin" and any(k in _sig for k in ("抢首评", "作品列表")):
+        platform = "kuaishou"
 
     # 微博/QQ空间链接帖：判定以正文文字为准（去"网页链接"后汉字 < 5 拦截）；
     # 模型抽取的 link_icon_present / ui_markers 仅记录日志辅助，不参与拦截判定
@@ -487,7 +583,7 @@ async def _check_one_deepseek(
         )
         if today == q_end and has_time_signal:
             return index, "ok", today_iso, ext.post_date_text or "", "", "", ""
-        if platform is not None:
+        if platform in _PAGE_DATE_PLATFORMS:
             detail = "未识别到平台发布日期（须显示明确日期）"
         else:
             detail = "未识别到日期或当天事件"

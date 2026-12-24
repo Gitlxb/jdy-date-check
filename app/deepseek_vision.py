@@ -43,13 +43,13 @@ SYSTEM_PROMPT = """你是图片信息抽取器，只负责把图片中的文字�
 规则：
 1) events 只能列出属于“24节气、中国传统/公历节日、纪念日、三伏（初伏/中伏/末伏/入伏）、中国人力资源日”等日历事件、且在图中文案或海报里实际可见的事件名（中文艺术字或英文均可，如“小暑”“MAJOR SNOW”“九一八事变纪念日”“末伏”“QINGMING”“儿童节”）。禁止仅凭日期/常识反推；禁止把公司名、活动名、奖项名、普通文案当事件；没有就返回 []。
 2) post_date_text 只取页面 UI 显示的发布/发布时间，不要把海报内印刷的日期当作页面发布日期；若页面只有“几分钟前/刚刚/昨天/1小时前”等相对时间，post_date_text 为 null，把原文填到 relative_time_text。
-3) 发布/相对时间的 UI 位置：微博在顶部（“微博正文”下方）；微信朋友圈、小红书、抖音、快手、QQ空间均在内容左下角。请只在该位置读取发布/相对时间。
-4) platform 判定：顶部有“微博正文”→ weibo；顶部有“详情”且含“来源：<手机型号>”或时间带“今天 HH:MM”字样或底部“说点什么吧” → qzone（QQ空间；“空间状态为私密”为可选、公开时可能不显示，不作为必要特征）；顶部有“详情”且无手机型号来源、有“评论/发送”输入框 → wechat_moments；头像昵称+内容+左下角“X分钟前/刚刚”列表页 → wechat_moments；出现“公众号”或“服务号”字样，或左侧缩略图+右侧文章标题+下方时间的分享卡片（即使无“公众号/服务号”字样）→ wechat_official；左下角日期+“赞/抢首评/收藏/分享” → kuaishou；“留下你的想法”或“公开可见”或“编辑和权限设置” → xiaohongshu；“赞/评论/收藏/更多”+左下角相对时间 → douyin。
+3) 发布/相对时间的 UI 位置：微博在顶部（“微博正文”下方）；微信朋友圈、小红书、抖音、快手、QQ空间均在内容左下角。快手左下角“@用户名”下一行通常是“YYYY-MM-DD HH:MM”，务必逐字读取填入 post_date_text；抖音通常只有“刚刚/X分钟前 发布了作品”或“X分钟前”，没有日期，post_date_text 为 null。
+4) platform 判定：顶部有“微博正文”→ weibo；顶部有“详情”且含“来源：<手机型号>”或时间带“今天 HH:MM”字样或底部“说点什么吧” → qzone（QQ空间；“空间状态为私密”为可选、公开时可能不显示，不作为必要特征）；顶部有“详情”且无手机型号来源、有“评论/发送”输入框 → wechat_moments；头像昵称+内容+左下角“X分钟前/刚刚”列表页 → wechat_moments；出现“公众号”或“服务号”字样，或左侧缩略图+右侧文章标题+下方时间的分享卡片（即使无“公众号/服务号”字样）→ wechat_official；“留下你的想法”或“公开可见”或“编辑和权限设置” → xiaohongshu；快手与抖音按以下特征严格区分（不要混淆）：快手=顶部/左上“作品列表”或右侧“抢首评”或有“分享”按钮+左下角“YYYY-MM-DD HH:MM” → kuaishou；抖音=右侧“赞/评论/收藏/更多”+左下角“刚刚/X分钟前 发布了作品”+右下角“公开”（无“抢首评/作品列表”，通常无页面日期） → douyin；若只看到“赞/评论/收藏/更多”而没有“抢首评/作品列表”，一律判 douyin，绝不判 kuaishou。
 5) is_official_share：服务号/公众号内容、朋友圈里分享的公众号文章卡片（左侧缩略图+右侧文章标题+下方日期，即使没有“公众号/服务号”字样）、或微博/QQ空间正文里分享的“网页链接”（正文末尾蓝色可点击的“网页链接”四字，微博通常带🔗图标、QQ空间不带），返回 true；普通用户朋友圈动态/说说/微博动态（正文无“网页链接”）返回 false。
 6) caption_text 必须原样保留页面正文文字（含“网页链接”四字与“🔗”图标，如有），不要改写、翻译、省略，也不要混入海报内文字。
 7) link_icon_present：页面上是否出现链条/回形针等“链接图标”（如 🔗 emoji 或小图标，常见于“网页链接”旁），有则 true；看不清或不确定时返回 false。
 8) ui_markers：只列出页面 UI 上的关键标记（最多 8 条，按出现顺序），不要逐条列普通正文句子：链接图标与“网页链接”文字、分享卡片（左侧缩略图+右侧标题）、页头（如“微博正文”“详情”）、底部操作按钮（如“转发/评论/赞”）、相对时间。每条三个字段：kind=icon（小图标/图形）|emoji（表情符号）|symbol（符号）|text（文字）|button（按钮）；text=可见文字原文（图标给简短描述，如“链接图标”）；role=link_marker（链接标记）|share_card（分享卡片）|detail（详情页）|action（操作按钮）|other。这些只是页面元素事实，绝对不要据此判断通过/不通过。
-9) 不要遗漏海报里的文字；看不清的字段返回空字符串或 null，不要编造。"""
+9) 不要遗漏海报里的文字；海报可能只是页面中的**小缩略图**，也要尽量放大读取其中可见文字（含艺术字、英文、小字）；若可辨认出日历事件（如 THANKSGIVING DAY→感恩节、CHRISTMAS EVE→平安夜、CHRISTMAS DAY→圣诞节），务必填入 events（name 用中文日历事件名，evidence 保留原文）。看不清的字段返回空字符串或 null，不要编造。"""
 
 
 @dataclass
@@ -235,7 +235,7 @@ def _decode(image_bytes: bytes) -> Any:
     return img
 
 
-def _jpeg_data_url(img: Any, max_side: int = 1600) -> str:
+def _jpeg_data_url(img: Any, max_side: int = 1600, *, raw_bytes: bytes | None = None) -> str:
     import cv2
 
     h, w = img.shape[:2]
@@ -248,6 +248,10 @@ def _jpeg_data_url(img: Any, max_side: int = 1600) -> str:
         scale = min(2.5, 1280.0 / float(longest))
     if abs(scale - 1.0) > 0.02:
         img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    elif raw_bytes is not None and len(raw_bytes) > 3 and raw_bytes[:3] == b"\xff\xd8\xff":
+        # 尺寸无需缩放且原图已是 JPEG：直接透传，免去一次重编码（小图/标准截图更省 CPU 与时间）
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}"
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     if not ok:
         raise DeepSeekError("图片编码失败")
@@ -263,26 +267,47 @@ class DeepSeekVisionClient:
         base_url: str = "https://api.deepseek.com",
         model: str = "deepseek-flash",
         timeout: float = 10.0,
-        max_concurrency: int = 6,
+        max_concurrency: int = 10,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = float(timeout)
         self._sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+        self._client: httpx.AsyncClient | None = None
 
-    def _build_content(self, image_bytes: bytes) -> list[dict[str, Any]]:
+    def _get_client(self) -> httpx.AsyncClient:
+        """复用同一个 AsyncClient（连接池），避免每次调用重新 TLS 握手。"""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+                timeout=httpx.Timeout(self.timeout, connect=min(4.0, self.timeout)),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        client, self._client = self._client, None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    def _build_content(self, image_bytes: bytes, *, include_fallback_crop: bool = True) -> list[dict[str, Any]]:
         img = _decode(image_bytes)
         content: list[dict[str, Any]] = [
             {"type": "text", "text": "请抽取图1（完整截图/原图）中的全部信息，严格按 JSON 输出。"},
-            {"type": "image_url", "image_url": {"url": _jpeg_data_url(img, 1600), "detail": "original"}},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": _jpeg_data_url(img, 1600, raw_bytes=image_bytes),
+                    "detail": "original",
+                },
+            },
         ]
         try:
             bbox = detect_poster_bbox(image_bytes)
         except Exception:  # noqa: BLE001
             bbox = None
+        h, w = img.shape[:2]
         if bbox is not None:
-            h, w = img.shape[:2]
             x0 = max(0, min(w - 1, int(w * bbox[0])))
             y0 = max(0, min(h - 1, int(h * bbox[1])))
             x1 = max(x0 + 1, min(w, int(w * bbox[2])))
@@ -295,12 +320,22 @@ class DeepSeekVisionClient:
                         {"type": "image_url", "image_url": {"url": _jpeg_data_url(crop, 1280), "detail": "original"}},
                     ]
                 )
+        elif include_fallback_crop and h >= 300 and w >= 150:
+            # 兜底（按需）：白底/小缩略图时 detect_poster_bbox 可能检不出矩形，裁中部内容区单独放大
+            y0, y1 = int(h * 0.14), int(h * 0.78)
+            if y1 - y0 >= 80:
+                crop = img[y0:y1, 0:w]
+                content.extend(
+                    [
+                        {"type": "text", "text": "图2：截图内容区（中部）的放大裁剪，请重点读取其中海报/图片的全部文字与事件（含缩略图里的小字、艺术字、英文）："},
+                        {"type": "image_url", "image_url": {"url": _jpeg_data_url(crop, 1280), "detail": "original"}},
+                    ]
+                )
         return content
 
-    async def extract(self, image_bytes: bytes, *, deadline: float | None = None) -> VisionExtraction:
-        if not self.api_key:
-            raise DeepSeekError("DEEPSEEK_API_KEY 未配置")
-        content = self._build_content(image_bytes)
+    async def _extract_with(
+        self, content: list[dict[str, Any]], deadline: float | None
+    ) -> VisionExtraction:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -326,14 +361,20 @@ class DeepSeekVisionClient:
                     "messages": [system_msg, {"role": "user", "content": user_content}],
                     "response_format": {"type": "json_object"},
                     "max_tokens": 2048,
+                    # temperature=0：信息抽取任务关闭随机采样，同一张图稳定输出（否则平台/日期会时有时无）
+                    "temperature": 0,
+                    "top_p": 1,
                     # 关闭思考模式：只做信息抽取，降低延迟与输出 token
                     "thinking": {"type": "disabled"},
                 }
                 try:
-                    async with httpx.AsyncClient(
-                        timeout=httpx.Timeout(remaining, connect=min(4.0, remaining))
-                    ) as client:
-                        resp = await client.post(url, json=payload, headers=headers)
+                    client = self._get_client()
+                    resp = await client.post(
+                        url,
+                        json=payload,
+                        headers=headers,
+                        timeout=httpx.Timeout(remaining, connect=min(4.0, remaining)),
+                    )
                     if resp.status_code == 200:
                         body = resp.json()
                         choices = body.get("choices") or []
@@ -371,3 +412,27 @@ class DeepSeekVisionClient:
                         continue
                     raise DeepSeekError(f"request failed: {e}") from e
             raise DeepSeekError(f"request failed: {last_err}")
+
+    async def extract(self, image_bytes: bytes, *, deadline: float | None = None) -> VisionExtraction:
+        if not self.api_key:
+            raise DeepSeekError("DEEPSEEK_API_KEY 未配置")
+        # 第一遍只发整图（+ 命中海报矩形时的图2），不默认发兜底裁剪，减少体积与视觉 token；
+        # 图片预处理（cv2 解码/缩放/编码）放线程，避免阻塞事件循环。
+        content = await asyncio.to_thread(self._build_content, image_bytes, include_fallback_crop=False)
+        ext = await self._extract_with(content, deadline)
+        if not ext.events and not ext.is_official_share:
+            # 抽不到事件（典型：朋友圈小缩略图）才补发中部裁剪再抽一次
+            try:
+                content2 = await asyncio.to_thread(
+                    self._build_content, image_bytes, include_fallback_crop=True
+                )
+            except Exception:  # noqa: BLE001
+                return ext
+            if content2 != content:
+                try:
+                    ext2 = await self._extract_with(content2, deadline)
+                except Exception:  # noqa: BLE001
+                    return ext
+                if len(ext2.events) >= len(ext.events):
+                    ext = ext2
+        return ext

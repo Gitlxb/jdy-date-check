@@ -36,6 +36,29 @@ EXCLUDED_EVENT_NAMES: frozenset[str] = frozenset({"世界儿童日"})
 _STRIP = str.maketrans("", "", " \t\r\n·•・.,，。、/-—_()（）[]【】:：")
 # OCR 常见形近字（仅用于事件匹配，不改原文）
 _CONFUSABLE = str.maketrans("曰", "日")
+# 常见繁体字 → 简体（海报常用繁体书法字，如「澳門回歸」「國慶節」；仅用于事件匹配）
+_TRAD_TO_SIMP = str.maketrans({
+    "門": "门", "歸": "归", "國": "国", "慶": "庆", "節": "节", "際": "际", "勞": "劳",
+    "動": "动", "兒": "儿", "師": "师", "護": "护", "樹": "树", "婦": "妇", "聖": "圣",
+    "誕": "诞", "臘": "腊", "陽": "阳", "農": "农", "曆": "历", "紀": "纪", "戰": "战",
+    "勝": "胜", "軍": "军", "黨": "党", "萬": "万", "歲": "岁", "團": "团", "圓": "圆",
+    "夢": "梦", "華": "华", "龍": "龙", "豐": "丰", "雙": "双", "臺": "台", "灣": "湾",
+    "東": "东", "學": "学", "醫": "医", "愛": "爱", "親": "亲", "電": "电", "視": "视",
+    "記": "记", "說": "说", "語": "语", "讀": "读", "寫": "写", "開": "开", "關": "关",
+    "問": "问", "間": "间", "風": "风", "雲": "云", "後": "后", "進": "进", "運": "运",
+    "選": "选", "舉": "举", "義": "义", "禮": "礼", "壽": "寿", "財": "财", "貨": "货",
+    "質": "质", "產": "产", "業": "业", "務": "务", "實": "实", "營": "营", "銷": "销",
+    "員": "员", "隊": "队", "會": "会", "議": "议", "論": "论", "談": "谈", "講": "讲",
+    "請": "请", "謝": "谢", "讓": "让", "變": "变", "遠": "远", "邊": "边", "達": "达",
+    "過": "过", "還": "还", "這": "这", "為": "为", "無": "无", "時": "时", "漢": "汉",
+    "滿": "满", "廣": "广", "廠": "厂", "應": "应", "該": "该", "將": "将", "專": "专",
+    "對": "对", "導": "导", "帶": "带", "幫": "帮", "幾": "几", "機": "机", "構": "构",
+    "標": "标", "樣": "样", "檢": "检", "驗": "验", "測": "测", "試": "试", "證": "证",
+    "書": "书", "畫": "画", "圖": "图", "號": "号", "碼": "码", "線": "线", "網": "网",
+    "絡": "络", "傳": "传", "體": "体", "統": "统", "總": "总", "結": "结", "規": "规",
+    "則": "则", "條": "条", "車": "车", "馬": "马", "鳥": "鸟", "魚": "鱼", "蘭": "兰",
+    "藥": "药",
+})
 _FUZZY_PATTERNS: dict[str, re.Pattern[str]] = {}
 
 # 24 节气英文名（海报常同时印英文，中文艺术字漏识时可由英文命中）
@@ -101,6 +124,7 @@ _EN_FESTIVAL_ALIASES: dict[str, tuple[str, ...]] = {
     "记者节": ("Journalists' Day", "Journalists Day", "Journalist Day"),
     "中国人力资源日": ("Human Resources Day", "HR Day"),
     "长津湖战役胜利纪念日": ("Battle of Chosin Reservoir",),
+    "感恩节": ("Thanksgiving", "Thanksgiving Day", "Happy Thanksgiving"),
 }
 
 # 少量人工同义词（仅影响 OCR 文本匹配，不存年度日期）。
@@ -244,7 +268,7 @@ _ANNIV_RE = re.compile(r"[0-9零一二三四五六七八九十百]+周年")
 
 def _norm(text: str) -> str:
     # 统一大写：英文别名（如 Major Snow）不区分大小写；去掉“93周年/80周年”等插入词
-    s = (text or "").translate(_STRIP).translate(_CONFUSABLE).upper()
+    s = (text or "").translate(_STRIP).translate(_CONFUSABLE).translate(_TRAD_TO_SIMP).upper()
     return _ANNIV_RE.sub("", s)
 
 
@@ -406,11 +430,21 @@ def detect_events(text: str, *, today: date | None = None) -> list[EventHit]:
         return []
     hits: dict[str, EventHit] = {}
     entries = _index_for(ref.year)
+    # 长别名优先占用文本区间；短别名若落在已占用区间内则跳过，
+    # 避免「圣诞节」的别名 CHRISTMAS 误命中「平安夜」的别名 CHRISTMAS EVE。
+    occupied: list[tuple[int, int]] = []
     for alias, name, d, source in entries:
         if name in hits:
             continue
-        if alias in s:
-            hits[name] = EventHit(name, d, source, alias)
+        start = s.find(alias)
+        while start >= 0 and any(
+            start < end and start + len(alias) > begin for begin, end in occupied
+        ):
+            start = s.find(alias, start + 1)
+        if start < 0:
+            continue
+        occupied.append((start, start + len(alias)))
+        hits[name] = EventHit(name, d, source, alias)
     if not hits:
         # 精确子串未命中：对 ≥4 字的别名做容忍 1 字间隔的模糊匹配
         for alias, name, d, source in entries:
