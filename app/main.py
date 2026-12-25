@@ -530,7 +530,7 @@ def _reason_text(status: str, msg: str) -> str:
     if status == "nodate":
         return "未识别到日期或当天事件"
     if status == "event_mismatch":
-        return "事件日期非当天"
+        return "事件日期非今天"
     if status == "date_rejected":
         return "日期不符合当前季度"
     if status == "timeout":
@@ -690,7 +690,7 @@ async def _check_one_deepseek(
 
     # 微信/企微朋友圈详情页准入：仅拦截列表页相对时间（刚刚/X分钟前/X小时前）；
     # 详情页「今天/昨天/前天 HH:MM」或纯时分不在此拦，交给事件/季度规则给出正确原因
-    # （例：昨天发的「平安夜」海报 → 事件路径提示「平安夜（12-24）非当天，今天 12-25」）
+    # （例：昨天发的「平安夜」海报 → 事件路径提示「平安夜（12-24）非今天，今天 12-25，提交时间已过，无法提交」）
     if (
         platform in ("wechat_moments", "wechat")
         and not official_share
@@ -705,17 +705,33 @@ async def _check_one_deepseek(
             if post_hit is None:
                 return index, "nodate", "", "", "", "未识别到平台发布日期（须显示明确日期）", ""
             if post_hit.normalized != today_iso:
-                return index, "date_rejected", post_hit.normalized, post_hit.raw, "", "页面发布日期非当天", ""
+                suffix = (
+                    "提交时间已过，无法提交"
+                    if post_hit.normalized < today_iso
+                    else "尚未到当天，无法提交"
+                )
+                detail = (
+                    f"页面发布日期（{post_hit.normalized[5:]}）非今天，"
+                    f"今天 {today_iso[5:]}，{suffix}"
+                )
+                return index, "date_rejected", post_hit.normalized, post_hit.raw, "", detail, ""
         bad = [h for h in event_hits if h.date != today_iso]
         if bad:
-            bad_desc = "、".join(f"{h.name}（{h.date[5:]}）" for h in bad)
+            bad_names = "、".join(f"{h.name}（{h.date[5:]}）" for h in bad)
+            bad_desc = "、".join(f"{h.name}（{h.date[5:]}）非今天" for h in bad)
+            if all(h.date < today_iso for h in bad):
+                suffix = "提交时间已过，无法提交"
+            elif all(h.date > today_iso for h in bad):
+                suffix = "尚未到当天，无法提交"
+            else:
+                suffix = "提交时间已过，无法提交"
             return (
                 index,
                 "event_mismatch",
                 "",
                 "",
-                f"event:{bad_desc}|today:{today_iso}",
-                f"{bad_desc}非当天，今天 {today_iso[5:]}",
+                f"event:{bad_names}|today:{today_iso}",
+                f"{bad_desc}，今天 {today_iso[5:]}，{suffix}",
                 ",".join(h.name for h in bad),
             )
         good = event_hits[0]
