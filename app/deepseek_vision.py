@@ -42,7 +42,7 @@ SYSTEM_PROMPT = """你是图片信息抽取器，只负责把图片中的文字�
 }
 规则：
 1) events 只能列出属于“24节气、中国传统/公历节日、纪念日、三伏（初伏/中伏/末伏/入伏）、中国人力资源日”等日历事件、且在图中文案或海报里实际可见的事件名（中文艺术字或英文均可，如“小暑”“MAJOR SNOW”“九一八事变纪念日”“末伏”“QINGMING”“儿童节”）。禁止仅凭日期/常识反推；禁止把公司名、活动名、奖项名、普通文案当事件；没有就返回 []。
-2) post_date_text 只取页面 UI 显示的发布/发布时间，不要把海报内印刷的日期当作页面发布日期；若页面只有“几分钟前/刚刚/昨天/1小时前”等相对时间，post_date_text 为 null，把原文填到 relative_time_text。
+2) post_date_text 只取页面 UI 显示的完整发布日期（年月日），不要把海报内印刷的日期当作页面发布日期；若页面只有相对时间或相对日期显示（“几分钟前/刚刚/1小时前”、“今天 HH:MM / 昨天 HH:MM / 前天 HH:MM”、或只有时分“14:19”），post_date_text 为 null，把原文原样填到 relative_time_text（保留“今天/昨天/前天”等前缀）。
 3) 发布/相对时间的 UI 位置：微博在顶部（“微博正文”下方）；微信朋友圈、小红书、抖音、快手、QQ空间均在内容左下角。快手左下角“@用户名”下一行通常是“YYYY-MM-DD HH:MM”，务必逐字读取填入 post_date_text；抖音通常只有“刚刚/X分钟前 发布了作品”或“X分钟前”，没有日期，post_date_text 为 null。
 4) platform 判定：顶部有“微博正文”→ weibo；顶部有“详情”且含“来源：<手机型号>”或时间带“今天 HH:MM”字样或底部“说点什么吧” → qzone（QQ空间；“空间状态为私密”为可选、公开时可能不显示，不作为必要特征）；顶部有“详情”且无手机型号来源、有“评论/发送”输入框 → wechat_moments；头像昵称+内容+左下角“X分钟前/刚刚”列表页 → wechat_moments；出现“公众号”或“服务号”字样，或左侧缩略图+右侧文章标题+下方时间的分享卡片（即使无“公众号/服务号”字样）→ wechat_official；“留下你的想法”或“公开可见”或“编辑和权限设置” → xiaohongshu；快手与抖音按以下特征严格区分（不要混淆）：快手=顶部/左上“作品列表”，或右侧“抢首评”“分享”，或底部“浏览｜看数据”“设置”，且左下角有完整“YYYY-MM-DD HH:MM” → kuaishou；抖音=右侧“赞/评论/收藏/更多(…)”，或左下角“刚刚/X分钟前 发布了作品”“1人赞过”，或右下角“公开”，且通常无页面日期 → douyin；若只看到“赞/评论/收藏/更多”而没有“抢首评/作品列表/看数据”，一律判 douyin，绝不判 kuaishou。
 5) is_official_share：服务号/公众号内容、朋友圈里分享的公众号文章卡片（左侧缩略图+右侧文章标题+下方日期，即使没有“公众号/服务号”字样）、或微博/QQ空间正文里分享的“网页链接”（正文末尾蓝色可点击的“网页链接”四字，微博通常带🔗图标、QQ空间不带），返回 true；普通用户朋友圈动态/说说/微博动态（正文无“网页链接”）返回 false。
@@ -260,13 +260,20 @@ def _jpeg_data_url(img: Any, max_side: int = 1600, *, raw_bytes: bytes | None = 
 
 
 class DeepSeekVisionClient:
+    # 方案 A（超时预算重构）：把 13s 总预算拆成「2 次有效尝试」——
+    # 单次尝试上限 5.5s（5.5 + 0.3 + 5.5 ≈ 11.3s），避免旧结构「首试 10s 超时后重试仅剩 ~2.5s 必然整单超时」。
+    _ATTEMPT_TIMEOUT_CAP = 5.5
+    _CONNECT_TIMEOUT = 2.5
+    # phase2 兜底裁剪门控：剩余预算不足 3.5s 直接跳过，避免把已成功的 phase1 结果拖成整单超时
+    _PHASE2_MIN_REMAINING = 3.5
+
     def __init__(
         self,
         api_key: str,
         *,
         base_url: str = "https://api.deepseek.com",
         model: str = "deepseek-flash",
-        timeout: float = 10.0,
+        timeout: float = 5.5,
         max_concurrency: int = 10,
     ) -> None:
         self.api_key = api_key
@@ -281,7 +288,7 @@ class DeepSeekVisionClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
-                timeout=httpx.Timeout(self.timeout, connect=min(4.0, self.timeout)),
+                timeout=httpx.Timeout(self.timeout, connect=min(self._CONNECT_TIMEOUT, self.timeout)),
             )
         return self._client
 
@@ -353,8 +360,10 @@ class DeepSeekVisionClient:
                 remaining = self.timeout
                 if deadline is not None:
                     remaining = min(remaining, deadline - time.perf_counter() - 0.2)
-                if remaining < 0.8:
-                    raise DeepSeekError("deadline exceeded before request")
+                attempt_timeout = min(remaining, self._ATTEMPT_TIMEOUT_CAP)
+                if attempt_timeout < 0.8:
+                    raise DeepSeekError("timeout: deadline exceeded before request")
+                connect_timeout = min(self._CONNECT_TIMEOUT, attempt_timeout)
                 user_content = content if attempt == 1 else content + [retry_hint]
                 payload: dict[str, Any] = {
                     "model": self.model,
@@ -367,13 +376,19 @@ class DeepSeekVisionClient:
                     # 关闭思考模式：只做信息抽取，降低延迟与输出 token
                     "thinking": {"type": "disabled"},
                 }
+                t_attempt = time.perf_counter()
                 try:
                     client = self._get_client()
                     resp = await client.post(
                         url,
                         json=payload,
                         headers=headers,
-                        timeout=httpx.Timeout(remaining, connect=min(4.0, remaining)),
+                        timeout=httpx.Timeout(
+                            connect=connect_timeout,
+                            read=attempt_timeout,
+                            write=min(3.0, attempt_timeout),
+                            pool=connect_timeout,
+                        ),
                     )
                     if resp.status_code == 200:
                         body = resp.json()
@@ -400,6 +415,9 @@ class DeepSeekVisionClient:
                             raise
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt == 1:
                         last_err = DeepSeekError(f"HTTP {resp.status_code}")
+                        logger.warning(
+                            "deepseek attempt=%d HTTP %d, retry in 0.4s", attempt, resp.status_code
+                        )
                         await asyncio.sleep(0.4)
                         continue
                     raise DeepSeekError(f"HTTP {resp.status_code}: {resp.text[:200]}")
@@ -407,10 +425,24 @@ class DeepSeekVisionClient:
                     raise
                 except (httpx.TimeoutException, httpx.HTTPError) as e:
                     last_err = e
+                    logger.warning(
+                        "deepseek attempt=%d failed: %s %s timeout=%.1fs connect=%.1fs elapsed=%dms remaining=%.1fs",
+                        attempt,
+                        type(e).__name__,
+                        str(e)[:120],
+                        attempt_timeout,
+                        connect_timeout,
+                        int((time.perf_counter() - t_attempt) * 1000),
+                        (deadline - time.perf_counter()) if deadline is not None else -1.0,
+                    )
                     if attempt == 1 and (deadline is None or deadline - time.perf_counter() > 1.2):
                         await asyncio.sleep(0.3)
                         continue
+                    if isinstance(e, httpx.TimeoutException):
+                        raise DeepSeekError(f"timeout: {e}") from e
                     raise DeepSeekError(f"request failed: {e}") from e
+            if isinstance(last_err, httpx.TimeoutException):
+                raise DeepSeekError(f"timeout: {last_err}") from last_err
             raise DeepSeekError(f"request failed: {last_err}")
 
     async def extract(self, image_bytes: bytes, *, deadline: float | None = None) -> VisionExtraction:
@@ -418,21 +450,39 @@ class DeepSeekVisionClient:
             raise DeepSeekError("DEEPSEEK_API_KEY 未配置")
         # 第一遍只发整图（+ 命中海报矩形时的图2），不默认发兜底裁剪，减少体积与视觉 token；
         # 图片预处理（cv2 解码/缩放/编码）放线程，避免阻塞事件循环。
+        t_start = time.perf_counter()
         content = await asyncio.to_thread(self._build_content, image_bytes, include_fallback_crop=False)
         ext = await self._extract_with(content, deadline)
+        phase1_ms = int((time.perf_counter() - t_start) * 1000)
+        phase2_ms: int | None = None
         if not ext.events and not ext.is_official_share:
-            # 抽不到事件（典型：朋友圈小缩略图）才补发中部裁剪再抽一次
-            try:
-                content2 = await asyncio.to_thread(
-                    self._build_content, image_bytes, include_fallback_crop=True
+            # 抽不到事件（典型：朋友圈小缩略图）才补发中部裁剪再抽一次；
+            # 门控（方案 A）：剩余预算不足则跳过，避免把已成功的 phase1 结果拖成整单超时
+            remain = None if deadline is None else deadline - time.perf_counter()
+            if remain is not None and remain < self._PHASE2_MIN_REMAINING:
+                logger.info(
+                    "deepseek skip phase2: remaining=%.1fs phase1=%dms events=%d",
+                    remain, phase1_ms, len(ext.events),
                 )
-            except Exception:  # noqa: BLE001
-                return ext
-            if content2 != content:
+            else:
+                t2 = time.perf_counter()
                 try:
-                    ext2 = await self._extract_with(content2, deadline)
+                    content2 = await asyncio.to_thread(
+                        self._build_content, image_bytes, include_fallback_crop=True
+                    )
                 except Exception:  # noqa: BLE001
-                    return ext
-                if len(ext2.events) >= len(ext.events):
-                    ext = ext2
+                    content2 = content
+                if content2 != content:
+                    try:
+                        ext2 = await self._extract_with(content2, deadline)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("deepseek phase2 failed: %s", type(e).__name__)
+                    else:
+                        phase2_ms = int((time.perf_counter() - t2) * 1000)
+                        if len(ext2.events) >= len(ext.events):
+                            ext = ext2
+        logger.info(
+            "deepseek phase1=%dms phase2=%s events=%d",
+            phase1_ms, f"{phase2_ms}ms" if phase2_ms is not None else "-", len(ext.events),
+        )
         return ext

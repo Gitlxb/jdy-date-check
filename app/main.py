@@ -9,7 +9,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -49,7 +49,7 @@ logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
 
 
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261224-7"
+_RULE_VERSION = "event-calendar-20261225-9"
 
 
 class VisionCache:
@@ -427,6 +427,105 @@ def _fmt_ui_markers(markers: list[dict[str, str]] | None) -> str:
     return ",".join(parts) or "-"
 
 
+def _quarter_tail_window(today: date, days: int) -> tuple[date, date]:
+    """返回当前季度最后 days 天的起止（含季度末 q_end）：days=3 → [q_end-2, q_end]。"""
+    _start, q_end = quarter_bounds(today)
+    return q_end - timedelta(days=days - 1), q_end
+
+
+def _relative_display(ext: VisionExtraction) -> tuple[str, str] | None:
+    """取页面显示的相对日期原文。
+
+    返回 (label, raw)：label ∈ {"today", "yesterday", "day_before"}；
+    raw 为原始显示文本（如 "前天 14:19" / "昨天 14:19" / "14:19" / "今天 14:19"）。
+    来源：relative_time_text、post_date_text、ui_markers 的 text。
+    """
+    sources = [ext.relative_time_text, ext.post_date_text] + [
+        str(m.get("text") or "") for m in (ext.ui_markers or [])
+    ]
+    # 1) 优先显式日期词：今天/昨天/前天 + HH:MM
+    for s in sources:
+        raw = (s or "").strip()
+        if not raw:
+            continue
+        compact = re.sub(r"\s+", "", raw)
+        m = re.search(r"(今天|昨天|前天)(?:[01]?\d|2[0-3])[:：][0-5]\d", compact)
+        if m:
+            label = {"今天": "today", "昨天": "yesterday", "前天": "day_before"}[m.group(1)]
+            return label, raw
+    # 2) 纯时分（无日期词）→ 视为当天
+    for s in sources:
+        raw = (s or "").strip()
+        if not raw:
+            continue
+        compact = re.sub(r"\s+", "", raw)
+        if re.fullmatch(r"(?:今天)?(?:[01]?\d|2[0-3])[:：][0-5]\d", compact):
+            return "today", raw
+    return None
+
+
+def _relative_text_is_day_or_time(text: str, today: date | None = None) -> bool:
+    """relative_time_text 是否为详情页的相对日期显示（可换算/可归当天），而非列表页相对时间。
+
+    真：今天/昨天/前天 HH:MM、纯 HH:MM、或能解析出绝对日期；
+    假：刚刚、X分钟前、X小时前、X天前、昨天（无时分）等列表页相对时间。
+    """
+    s = re.sub(r"\s+", "", text or "")
+    if not s:
+        return False
+    if re.fullmatch(r"(?:今天|昨天|前天)?(?:[01]?\d|2[0-3])[:：][0-5]\d", s):
+        return True
+    return extract_first(text or "", today=today) is not None
+
+
+def _wechat_official_caption(ext: VisionExtraction) -> bool:
+    """微信页面文案/UI 标记是否出现「公众号」或「服务号」字样（不含海报文字 poster_text）。"""
+    text = re.sub(
+        r"\s+", "", (ext.caption_text or "") + " " + _ui_marker_sig(ext.ui_markers)
+    )
+    return "公众号" in text or "服务号" in text
+
+
+def _quarter_tail_relative_pass(
+    platform: str | None, ext: VisionExtraction, today: date
+) -> tuple[date, str] | None:
+    """季度末窗口内「相对日期显示」放行（仅公众号分享，其余时间走原规则）。
+
+    - QQ空间（正文含“网页链接”，仅链接已在前置 link_only 拦截）：
+      today ∈ 季度最后 3 天 [q_end-2, q_end]，截图时间为 今天/昨天/前天 + HH:MM
+      （或纯 HH:MM 视作今天）；推算日期须落在 [q_end-2, q_end] 内 → 返回 (推算日期, 原文)；
+    - 微信（platform ∈ wechat_moments/wechat/wechat_official）：
+      today ∈ 季度最后 2 天 [q_end-1, q_end]，页面文案/UI 含「公众号/服务号」，
+      截图时间为 今天/昨天 HH:MM 或纯 HH:MM（不含 前天）→ 返回 (today, 原文)。
+    未命中/不满足返回 None。
+    """
+    rel = _relative_display(ext)
+    if rel is None:
+        return None
+    label, raw = rel
+    if platform == "qzone":
+        caption_compact = re.sub(r"\s+", "", ext.caption_text or "")
+        if "网页链接" not in caption_compact:
+            return None
+        ws, q_end = _quarter_tail_window(today, 3)
+        if not (ws <= today <= q_end):
+            return None
+        offset = {"today": 0, "yesterday": 1, "day_before": 2}[label]
+        computed = today - timedelta(days=offset)
+        if ws <= computed <= q_end:
+            return computed, raw
+        return None
+    if platform in ("wechat_moments", "wechat", "wechat_official"):
+        if label == "day_before":
+            return None  # 微信允许 今天/昨天 HH:MM，不含 前天 HH:MM
+        if not _wechat_official_caption(ext):
+            return None
+        ws, q_end = _quarter_tail_window(today, 2)
+        if ws <= today <= q_end:
+            return today, raw
+    return None
+
+
 def _reason_text(status: str, msg: str) -> str:
     if status == "nodate":
         return "未识别到日期或当天事件"
@@ -435,6 +534,8 @@ def _reason_text(status: str, msg: str) -> str:
     if status == "date_rejected":
         return "日期不符合当前季度"
     if status == "timeout":
+        return "识别超时"
+    if msg.startswith("deepseek: timeout"):
         return "识别超时"
     if msg.startswith("download:"):
         return "图片下载失败"
@@ -524,7 +625,10 @@ async def _check_one_deepseek(
             )
         except Exception as e:  # noqa: BLE001
             logger.exception("image %s deepseek extract failed", index)
-            return index, "error", "", "", f"deepseek: {e}", "识别失败", ""
+            msg = f"deepseek: {e}"
+            if isinstance(e, DeepSeekError) and str(e).startswith("timeout"):
+                return index, "error", "", "", msg, "识别超时", ""
+            return index, "error", "", "", msg, "识别失败", ""
         await vision_cache.set(key, ext.to_dict())
 
     combined = "\n".join(
@@ -578,8 +682,26 @@ async def _check_one_deepseek(
     post_hit = extract_first(ext.post_date_text, today=today) if ext.post_date_text else None
     today_iso = today.isoformat()
 
-    # 微信/企微朋友圈详情页准入：出现相对时间（1分钟前/刚刚）→ 非详情页，整体不通过
-    if platform in ("wechat_moments", "wechat") and not official_share and ext.relative_time_text:
+    # 季度末窗口例外（仅公众号分享，相对日期显示）：QQ空间最后 3 天 / 微信最后 2 天
+    if post_hit is None:
+        tail_pass = _quarter_tail_relative_pass(platform, ext, today)
+        if tail_pass is not None:
+            pass_date, pass_text = tail_pass
+            logger.info(
+                "image=%d quarter_tail_pass platform=%s date=%s text=%r",
+                index, platform, pass_date.isoformat(), pass_text,
+            )
+            return index, "ok", pass_date.isoformat(), pass_text, "", "", ""
+
+    # 微信/企微朋友圈详情页准入：仅拦截列表页相对时间（刚刚/X分钟前/X小时前）；
+    # 详情页「今天/昨天/前天 HH:MM」或纯时分不在此拦，交给事件/季度规则给出正确原因
+    # （例：昨天发的「平安夜」海报 → 事件路径提示「平安夜（12-24）非当天，今天 12-25」）
+    if (
+        platform in ("wechat_moments", "wechat")
+        and not official_share
+        and ext.relative_time_text
+        and not _relative_text_is_day_or_time(ext.relative_time_text, today)
+    ):
         return index, "nodate", "", "", "", "请进入朋友圈详情页截图（相对时间无效）", ""
 
     if event_hits and not official_share:

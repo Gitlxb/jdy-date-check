@@ -47,7 +47,7 @@ class Settings:
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-flash"
-    deepseek_timeout_seconds: float = 10.0
+    deepseek_timeout_seconds: float = 5.5
     deepseek_max_concurrency: int = 10
     # 可选：VisionCache 共享 Redis（与反馈系统同网络）；留空/连不上则退回进程内内存缓存
     redis_url: str = ""
@@ -70,7 +70,7 @@ def load_settings() -> Settings:
         deepseek_api_key=_get_str("DEEPSEEK_API_KEY"),
         deepseek_base_url=_get_str("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/"),
         deepseek_model=_get_str("DEEPSEEK_MODEL", "deepseek-flash"),
-        deepseek_timeout_seconds=_get_float("DEEPSEEK_TIMEOUT_SECONDS", 10.0),
+        deepseek_timeout_seconds=_get_float("DEEPSEEK_TIMEOUT_SECONDS", 5.5),
         deepseek_max_concurrency=_get_int("DEEPSEEK_MAX_CONCURRENCY", 10),
         redis_url=_get_str("REDIS_URL"),
     )
