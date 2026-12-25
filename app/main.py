@@ -542,24 +542,19 @@ def _reason_text(status: str, msg: str) -> str:
     return "识别异常"
 
 
-def _build_summary(total: int, _passed: list[int], failed_desc: list[str]) -> str:
-    """只展示未通过张数与去重后的原因；通过图片与序号不写入说明。"""
+def _build_summary(total: int, failed_items: list[tuple[int, str]]) -> str:
+    """未通过时按图片逐行列出原因（带序号）；全部通过返回固定文案。"""
     if total <= 0:
         return "未收到图片"
-    if not failed_desc:
+    if not failed_items:
         return "图片日期校验通过"
-    uniq: list[str] = []
-    seen: set[str] = set()
-    for r in failed_desc:
-        reason = (r or "").strip()
-        if reason and reason not in seen:
-            seen.add(reason)
-            uniq.append(reason)
-    reasons = "；".join(uniq)
     service_reasons = {"识别超时", "图片下载失败", "识别异常"}
-    if uniq and all(u in service_reasons for u in uniq):
-        return f"图片日期校验未通过：共{len(failed_desc)}张，{reasons}；请稍后重试"
-    return f"图片日期校验未通过：共{len(failed_desc)}张，{reasons}；请删除未通过的图片后重试"
+    all_service = all((r or "").strip() in service_reasons for _, r in failed_items)
+    lines = ["图片日期校验未通过："]
+    for idx, reason in failed_items:
+        lines.append(f"第{idx}张，{(reason or '').strip()}；")
+    lines.append("请稍后重试" if all_service else "请删除未通过的图片后重试")
+    return "\n".join(lines)
 
 
 def _model_platform(name: str) -> str | None:
@@ -720,7 +715,7 @@ async def _check_one_deepseek(
                 "",
                 "",
                 f"event:{bad_desc}|today:{today_iso}",
-                f"{bad_desc} 非当天，今天 {today_iso[5:]}",
+                f"{bad_desc}非当天，今天 {today_iso[5:]}",
                 ",".join(h.name for h in bad),
             )
         good = event_hits[0]
@@ -813,7 +808,7 @@ async def date_check(request: Request) -> JSONResponse:
     items: list[dict] = []
     passed: list[int] = []
     missed: list[int] = []
-    failed_desc: list[str] = []
+    failed_items: list[tuple[int, str]] = []
     has_error = False
     first_date = ""
     first_text = ""
@@ -824,7 +819,7 @@ async def date_check(request: Request) -> JSONResponse:
             missed.append(idx)
             has_error = True
             items.append({"i": idx, "r": "异常", "msg": "timeout"})
-            failed_desc.append("识别超时")
+            failed_items.append((idx, "识别超时"))
             continue
         _idx, status, d, txt, msg, detail, event_name = res
         if status == "ok":
@@ -838,24 +833,24 @@ async def date_check(request: Request) -> JSONResponse:
         elif status == "nodate":
             missed.append(idx)
             items.append({"i": idx, "r": "未识别"})
-            failed_desc.append(detail)
+            failed_items.append((idx, detail))
         elif status == "event_mismatch":
             missed.append(idx)
             items.append({"i": idx, "r": "未通过", "e": event_name, "msg": detail})
-            failed_desc.append(detail)
+            failed_items.append((idx, detail))
         elif status in ("date_rejected", "link_only"):
             missed.append(idx)
             items.append({"i": idx, "r": "未通过", "msg": detail})
-            failed_desc.append(detail)
+            failed_items.append((idx, detail))
         else:
             missed.append(idx)
             has_error = True
             items.append({"i": idx, "r": "异常", "msg": (msg or "")[:160]})
-            failed_desc.append(_reason_text(status, msg or ""))
+            failed_items.append((idx, _reason_text(status, msg or "")))
 
     pass_count = len(passed)
     fail_count = len(missed)
-    summary = _build_summary(total, passed, failed_desc)
+    summary = _build_summary(total, failed_items)
     if pass_count == total:
         result = "通过"
     elif pass_count > 0:
@@ -869,7 +864,8 @@ async def date_check(request: Request) -> JSONResponse:
     logger.info(
         "result=%s ip=%s count=%d passed=%d pass_idx=%s miss=%s elapsed=%dms summary=%s",
         result, client_ip, total, pass_count,
-        ",".join(map(str, passed)) or "-", ",".join(map(str, missed)) or "-", elapsed, summary,
+        ",".join(map(str, passed)) or "-", ",".join(map(str, missed)) or "-", elapsed,
+        summary.replace("\n", " | "),
     )
     return _resp(
         result,
