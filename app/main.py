@@ -49,7 +49,7 @@ logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
 
 
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261225-9"
+_RULE_VERSION = "event-calendar-20261226-10"
 
 
 class VisionCache:
@@ -410,6 +410,31 @@ def _correct_ks_dy_platform(
     return platform
 
 
+def _wechat_page_flags(ext: VisionExtraction) -> tuple[bool, bool, bool]:
+    """微信页面 UI 特征：返回 (页头标题为「详情」, 底部有「详情 >」跳转按钮, 有「发送/发表评论」)。
+
+    底部「详情 >」是图片查看器页的跳转按钮，不能当页头标题「详情」。
+    """
+    detail_title = False
+    viewer_btn = False
+    send_btn = False
+    for m in ext.ui_markers or []:
+        text = re.sub(r"\s+", "", str(m.get("text") or ""))
+        if not text:
+            continue
+        kind = str(m.get("kind") or "").lower()
+        role = str(m.get("role") or "").lower()
+        if "发送" in text or "发表评论" in text:
+            send_btn = True
+        if "详情" in text:
+            has_arrow = ">" in text or "›" in text
+            if has_arrow or role == "action":
+                viewer_btn = True
+            elif text == "详情" and (role == "detail" or role == ""):
+                detail_title = True
+    return detail_title, viewer_btn, send_btn
+
+
 def _weibo_link_only(caption_text: str) -> bool:
     """微博链接帖（正文含“网页链接”）去掉链接标记后汉字不足 5 个 → 仅链接、缺正文文案。"""
     s = re.sub(r"\s+", "", caption_text or "")
@@ -658,6 +683,17 @@ async def _check_one_deepseek(
     platform = _correct_ks_dy_platform(platform, ext.ui_markers)
     if platform is None and not official_share and combined:
         platform = detect_platform(combined)
+
+    # 微信（含企业微信/公众号）：必须进入朋友圈「详情」页截图（页头居中「详情」+ 底部评论/发送）；
+    # 图片查看器页（底部「详情 >」跳转按钮、无发送）与列表页一律拒绝。
+    detail_title, viewer_btn, send_btn = _wechat_page_flags(ext)
+    is_wechat = platform in ("wechat_moments", "wechat", "wechat_official") or viewer_btn
+    if is_wechat and (viewer_btn or not (detail_title and send_btn)):
+        logger.info(
+            "image=%d wechat_page_reject detail_title=%s viewer_btn=%s send_btn=%s markers=%s",
+            index, detail_title, viewer_btn, send_btn, _fmt_ui_markers(ext.ui_markers),
+        )
+        return index, "nodate", "", "", "", "请进入微信朋友圈「详情」页截图（当前为图片预览页或非详情页）", ""
 
     # 微博/QQ空间链接帖：判定以正文文字为准（去"网页链接"后汉字 < 5 拦截）；
     # 模型抽取的 link_icon_present / ui_markers 仅记录日志辅助，不参与拦截判定
