@@ -49,7 +49,7 @@ logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
 
 
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261226-11"
+_RULE_VERSION = "event-calendar-20261226-12"
 
 
 class VisionCache:
@@ -452,6 +452,22 @@ def _fmt_ui_markers(markers: list[dict[str, str]] | None) -> str:
     return ",".join(parts) or "-"
 
 
+def _post_date_hit(ext: VisionExtraction, today: date) -> Any | None:
+    """解析页面发布日期：优先 post_date_text；为空/无日期时兜底解析 relative_time_text。
+
+    兜底只接受「无显式年份的月日/月日+时分」（如 12月25日 12:35、12-25 12:35，常见于
+    当年企业微信/微信朋友圈详情页被模型放进 relative_time_text）；extract_first 对
+    昨天 HH:MM / 今天 HH:MM / 纯 HH:MM / X分钟前 解析不出，自动不采用；带显式年份的
+    文本（如查看器标题 2026年12月22日 16:13）不兜底。
+    """
+    hit = extract_first(ext.post_date_text, today=today) if ext.post_date_text else None
+    if hit is None and ext.relative_time_text:
+        rel_txt = ext.relative_time_text.strip()
+        if not re.search(r"(?:19|20)\d{2}\s*年?|(?:19|20)\d{2}[-/.]", rel_txt):
+            hit = extract_first(rel_txt, today=today)
+    return hit
+
+
 def _quarter_tail_window(today: date, days: int) -> tuple[date, date]:
     """返回当前季度最后 days 天的起止（含季度末 q_end）：days=3 → [q_end-2, q_end]。"""
     _start, q_end = quarter_bounds(today)
@@ -710,7 +726,7 @@ async def _check_one_deepseek(
     if not official_share and platform in ("weibo", "qzone") and "网页链接" in combined:
         official_share = True
 
-    post_hit = extract_first(ext.post_date_text, today=today) if ext.post_date_text else None
+    post_hit = _post_date_hit(ext, today)
     today_iso = today.isoformat()
 
     # 季度末窗口例外（仅公众号分享，相对日期显示）：QQ空间最后 3 天 / 微信最后 2 天
