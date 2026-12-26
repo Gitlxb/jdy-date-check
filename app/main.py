@@ -49,7 +49,7 @@ logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
 
 
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261226-12"
+_RULE_VERSION = "event-calendar-20261226-13"
 
 
 class VisionCache:
@@ -410,29 +410,45 @@ def _correct_ks_dy_platform(
     return platform
 
 
-def _wechat_page_flags(ext: VisionExtraction) -> tuple[bool, bool, bool]:
-    """微信页面 UI 特征：返回 (页头标题为「详情」, 底部有「详情 >」跳转按钮, 有「发送/发表评论」)。
+_VIEWER_TITLE_RE = re.compile(
+    r"^(?:"
+    r"(?:19|20)\d{2}年\d{1,2}月\d{1,2}日(?:\d{1,2}[:：]\d{2})?"
+    r"|\d{1,2}月\d{1,2}日(?:\d{1,2}[:：]\d{2})?"
+    r"|(?:昨天|今天)?\d{1,2}[:：]\d{2}"
+    r")$"
+)
 
-    底部「详情 >」是图片查看器页的跳转按钮，不能当页头标题「详情」。
+
+def _wechat_page_flags(ext: VisionExtraction) -> tuple[bool, bool, bool, bool]:
+    """微信页面 UI 特征：返回 (页头「详情」, 查看器按钮「详情 >」, 评论输入区, 查看器顶栏时间标题)。
+
+    - detail_title：页头标题「详情」（role 非 action、无箭头）；
+    - viewer_btn：底部跳转按钮「详情 >」（含 >/› 或 role=action）；
+    - comment_box：底部评论输入区（文本/按钮含「评论」，排除图标 marker 如「评论图标 0」；
+      聊天窗口的「发送」按钮不算，避免聊天截图冒充详情页）；
+    - viewer_title：图片查看器/预览页顶栏的日期时间标题（2026年12月22日 16:13 / 12月25日 12:35 / 16:13）。
     """
     detail_title = False
     viewer_btn = False
-    send_btn = False
+    comment_box = False
+    viewer_title = False
     for m in ext.ui_markers or []:
         text = re.sub(r"\s+", "", str(m.get("text") or ""))
         if not text:
             continue
         kind = str(m.get("kind") or "").lower()
         role = str(m.get("role") or "").lower()
-        if "发送" in text or "发表评论" in text:
-            send_btn = True
+        if kind != "icon" and "评论" in text and "图标" not in text:
+            comment_box = True
         if "详情" in text:
             has_arrow = ">" in text or "›" in text
             if has_arrow or role == "action":
                 viewer_btn = True
-            elif text == "详情" and (role == "detail" or role == ""):
+            elif text == "详情":
                 detail_title = True
-    return detail_title, viewer_btn, send_btn
+        if not viewer_title and _VIEWER_TITLE_RE.fullmatch(text):
+            viewer_title = True
+    return detail_title, viewer_btn, comment_box, viewer_title
 
 
 def _weibo_link_only(caption_text: str) -> bool:
@@ -452,16 +468,22 @@ def _fmt_ui_markers(markers: list[dict[str, str]] | None) -> str:
     return ",".join(parts) or "-"
 
 
-def _post_date_hit(ext: VisionExtraction, today: date) -> Any | None:
+def _post_date_hit(ext: VisionExtraction, today: date, platform: str | None = None) -> Any | None:
     """解析页面发布日期：优先 post_date_text；为空/无日期时兜底解析 relative_time_text。
 
     兜底只接受「无显式年份的月日/月日+时分」（如 12月25日 12:35、12-25 12:35，常见于
     当年企业微信/微信朋友圈详情页被模型放进 relative_time_text）；extract_first 对
     昨天 HH:MM / 今天 HH:MM / 纯 HH:MM / X分钟前 解析不出，自动不采用；带显式年份的
     文本（如查看器标题 2026年12月22日 16:13）不兜底。
+    微信查看器/图片预览页（无详情证据或存在「详情 >」按钮）不得用 relative 兜底出日期。
     """
     hit = extract_first(ext.post_date_text, today=today) if ext.post_date_text else None
     if hit is None and ext.relative_time_text:
+        detail_title, viewer_btn, comment_box, viewer_title = _wechat_page_flags(ext)
+        if (platform in ("wechat_moments", "wechat") or (platform is None and viewer_title)) and not (
+            (detail_title or comment_box) and not viewer_btn
+        ):
+            return None
         rel_txt = ext.relative_time_text.strip()
         if not re.search(r"(?:19|20)\d{2}\s*年?|(?:19|20)\d{2}[-/.]", rel_txt):
             hit = extract_first(rel_txt, today=today)
@@ -700,14 +722,20 @@ async def _check_one_deepseek(
     if platform is None and not official_share and combined:
         platform = detect_platform(combined)
 
-    # 微信图片查看器页拒绝：只认底部「详情 >」跳转按钮（viewer_btn）。
-    # 企业微信/微信朋友圈详情页（含分享卡片：底部仅「评论」占位，无“发送/发表评论”）与
-    # 公众号文章页不再因缺少发送按钮被误拦；列表页仍由下方相对时间准入拦截。
-    detail_title, viewer_btn, send_btn = _wechat_page_flags(ext)
-    if viewer_btn:
+    # 微信/企业微信朋友圈详情页准入（正向证据 + 查看器特征）：
+    # 详情页必须有「详情」页头 或 底部评论输入区（含分享卡片底部“评论”占位）；
+    # 出现底部「详情 >」跳转按钮（viewer_btn），或平台为朋友圈且无详情证据，
+    # 或平台未判定但 markers 出现查看器顶栏时间标题（viewer_title）→ 拒绝；
+    # 公众号文章页（wechat_official）不套此门。列表页无详情证据同样在此被拒。
+    detail_title, viewer_btn, comment_box, viewer_title = _wechat_page_flags(ext)
+    is_wechat_moment = platform in ("wechat_moments", "wechat")
+    no_detail_evidence = not (detail_title or comment_box)
+    if viewer_btn or (
+        no_detail_evidence and (is_wechat_moment or (platform is None and viewer_title))
+    ):
         logger.info(
-            "image=%d wechat_page_reject detail_title=%s viewer_btn=%s send_btn=%s markers=%s",
-            index, detail_title, viewer_btn, send_btn, _fmt_ui_markers(ext.ui_markers),
+            "image=%d wechat_page_reject detail_title=%s viewer_btn=%s comment_box=%s viewer_title=%s markers=%s",
+            index, detail_title, viewer_btn, comment_box, viewer_title, _fmt_ui_markers(ext.ui_markers),
         )
         return index, "nodate", "", "", "", "请进入微信朋友圈「详情」页截图（当前为图片预览页或非详情页）", ""
 
@@ -726,7 +754,7 @@ async def _check_one_deepseek(
     if not official_share and platform in ("weibo", "qzone") and "网页链接" in combined:
         official_share = True
 
-    post_hit = _post_date_hit(ext, today)
+    post_hit = _post_date_hit(ext, today, platform)
     today_iso = today.isoformat()
 
     # 季度末窗口例外（仅公众号分享，相对日期显示）：QQ空间最后 3 天 / 微信最后 2 天
