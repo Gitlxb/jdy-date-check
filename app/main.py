@@ -49,7 +49,7 @@ logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
 
 
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261226-10"
+_RULE_VERSION = "event-calendar-20261226-11"
 
 
 class VisionCache:
@@ -684,11 +684,11 @@ async def _check_one_deepseek(
     if platform is None and not official_share and combined:
         platform = detect_platform(combined)
 
-    # 微信（含企业微信/公众号）：必须进入朋友圈「详情」页截图（页头居中「详情」+ 底部评论/发送）；
-    # 图片查看器页（底部「详情 >」跳转按钮、无发送）与列表页一律拒绝。
+    # 微信图片查看器页拒绝：只认底部「详情 >」跳转按钮（viewer_btn）。
+    # 企业微信/微信朋友圈详情页（含分享卡片：底部仅「评论」占位，无“发送/发表评论”）与
+    # 公众号文章页不再因缺少发送按钮被误拦；列表页仍由下方相对时间准入拦截。
     detail_title, viewer_btn, send_btn = _wechat_page_flags(ext)
-    is_wechat = platform in ("wechat_moments", "wechat", "wechat_official") or viewer_btn
-    if is_wechat and (viewer_btn or not (detail_title and send_btn)):
+    if viewer_btn:
         logger.info(
             "image=%d wechat_page_reject detail_title=%s viewer_btn=%s send_btn=%s markers=%s",
             index, detail_title, viewer_btn, send_btn, _fmt_ui_markers(ext.ui_markers),
