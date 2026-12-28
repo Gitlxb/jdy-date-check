@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -144,6 +144,36 @@ class VisionCache:
                 self._data.pop(k, None)
         self._data[key] = (time.time() + ttl, payload)
 
+    async def try_lock(self, key: str, ttl: int = 20) -> bool:
+        """跨 worker 单飞锁：Redis SET NX EX；无 Redis/异常时返回 True（不阻塞，退回进程内 future 去重）。"""
+        client = await self._client()
+        if client is None:
+            return True
+        try:
+            return bool(await client.set(self._PREFIX + "lock:" + key, "1", nx=True, ex=ttl))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("vision_cache redis lock 失败: %s", e)
+            return True
+
+    async def release_lock(self, key: str) -> None:
+        client = await self._client()
+        if client is None:
+            return
+        try:
+            await client.delete(self._PREFIX + "lock:" + key)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("vision_cache redis unlock 失败: %s", e)
+
+    async def lock_exists(self, key: str) -> bool:
+        client = await self._client()
+        if client is None:
+            return False
+        try:
+            return bool(await client.exists(self._PREFIX + "lock:" + key))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("vision_cache redis lock_exists 失败: %s", e)
+            return False
+
     async def clear(self) -> None:
         # 抽取事实与日历无关；Redis 侧交给 TTL 过期，不清空共享库
         self._data.clear()
@@ -163,6 +193,36 @@ vision_cache = VisionCache(
     getattr(settings, "redis_url", ""),
 )
 _calendar_guard = asyncio.Lock()
+
+# 同 key 单飞（去重并发重复抽取）：进程内 future + Redis 锁（跨 worker）
+_VISION_LOCK_TTL = 20
+_VISION_WAIT_MAX_SECONDS = 6.0
+_VISION_WAIT_POLL_SECONDS = 0.15
+_inflight_extracts: dict[str, asyncio.Future] = {}
+
+
+async def _await_inflight(fut: asyncio.Future, deadline: float) -> dict | None:
+    """等待同进程同 key 的抽取 future；超时/失败返回 None（调用方回退自行处理）。"""
+    timeout = max(0.2, min(_VISION_WAIT_MAX_SECONDS, deadline - time.perf_counter() - 1.0))
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _wait_vision_result(key: str, deadline: float) -> dict | None:
+    """跨 worker 单飞：轮询 Redis 缓存等待持锁请求写入结果；对方失败释放锁则提前返回 None。"""
+    wait_until = time.perf_counter() + _VISION_WAIT_MAX_SECONDS
+    if deadline is not None:
+        wait_until = min(wait_until, deadline - 1.0)
+    while time.perf_counter() < wait_until:
+        await asyncio.sleep(_VISION_WAIT_POLL_SECONDS)
+        val = await vision_cache.get(key)
+        if val is not None:
+            return val
+        if not await vision_cache.lock_exists(key):
+            return None
+    return None
 _vision_client: DeepSeekVisionClient | None = None
 
 
@@ -179,9 +239,38 @@ def get_vision_client() -> DeepSeekVisionClient:
     return _vision_client
 
 
+_VOLATILE_URL_PARAMS = frozenset({
+    "e", "token", "sign", "signature", "expires", "expire",
+    "ossaccesskeyid", "x-amz-signature", "x-amz-credential",
+    "x-amz-date", "x-amz-expires", "x-amz-signedheaders", "x-amz-security-token",
+})
+
+
+def _normalize_url_for_cache(url: str) -> str:
+    """缓存键用的 URL 归一化：去掉签名/过期等易变 query 参数（如简道云 ?e=…&token=…），
+    仅保留 scheme/host/path 与稳定参数（如 attname），避免重新签名后缓存失效。"""
+    raw = (url or "").strip()
+    try:
+        parts = urlsplit(raw)
+        if not parts.scheme or not parts.netloc:
+            return raw
+        query = sorted(
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k.lower() not in _VOLATILE_URL_PARAMS
+        )
+        return urlunsplit(
+            (parts.scheme.lower(), parts.netloc.lower(), parts.path, urlencode(query), "")
+        )
+    except Exception:  # noqa: BLE001
+        return raw
+
+
 def _cache_key(url: str, year: int) -> str:
     # 事件日期按年份解析；跨年时强制换 key，避免复用旧年份的事件日期。
-    return hashlib.sha1(f"{_RULE_VERSION}|{year}|{url}".encode("utf-8")).hexdigest()
+    return hashlib.sha1(
+        f"{_RULE_VERSION}|{year}|{_normalize_url_for_cache(url)}".encode("utf-8")
+    ).hexdigest()
 
 
 @asynccontextmanager
@@ -654,40 +743,79 @@ async def _check_one_deepseek(
     """
     key = _cache_key(url, today.year)
     cached = await vision_cache.get(key)
+
+    owned_lock = False
+    local_future: asyncio.Future | None = None
+    if cached is None:
+        # ① 进程内单飞：同 worker 并发的同 key 请求等待首个抽取值
+        inflight = _inflight_extracts.get(key)
+        if inflight is not None and not inflight.done():
+            cached = await _await_inflight(inflight, deadline)
+            if cached is None:
+                cached = await vision_cache.get(key)
+        # ② 跨 worker 单飞：其他 worker 持锁抽同一张图时等它写缓存
+        if cached is None:
+            owned_lock = await vision_cache.try_lock(key, ttl=_VISION_LOCK_TTL)
+            if not owned_lock:
+                cached = await _wait_vision_result(key, deadline)
+                if cached is None:
+                    # 持有者失败/超时已释放锁，或等待超时：再抢一次；抢不到也自己兜底处理
+                    owned_lock = await vision_cache.try_lock(key, ttl=_VISION_LOCK_TTL)
+        # 抢到锁后再查一次缓存（double-check）：避免与刚好完成的同 key 请求重复抽取
+        if cached is None and owned_lock:
+            cached = await vision_cache.get(key)
+            if cached is not None:
+                await vision_cache.release_lock(key)
+                owned_lock = False
+        if cached is None:
+            local_future = asyncio.get_running_loop().create_future()
+            _inflight_extracts[key] = local_future
+
     if cached is not None:
         ext = VisionExtraction.from_dict(cached)
     else:
         try:
-            data = await download_image(
-                url,
-                timeout=settings.image_timeout_seconds,
-                max_bytes=settings.max_image_bytes,
-                allow_private=settings.allow_private_hosts,
-            )
-        except DownloadError as e:
-            return index, "error", "", "", f"download: {e}", "图片下载失败", ""
-        try:
-            t0 = time.perf_counter()
-            ext = await get_vision_client().extract(data, deadline=deadline)
-            logger.info(
-                "image=%d deepseek=%dms platform=%s official=%s post_date=%r events=%s poster_chars=%d link_icon=%s markers=%s",
-                index,
-                int((time.perf_counter() - t0) * 1000),
-                ext.platform,
-                ext.is_official_share,
-                ext.post_date_text,
-                [e.get("name") for e in ext.events],
-                len(ext.poster_text),
-                ext.link_icon_present,
-                _fmt_ui_markers(ext.ui_markers),
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.exception("image %s deepseek extract failed", index)
-            msg = f"deepseek: {e}"
-            if isinstance(e, DeepSeekError) and str(e).startswith("timeout"):
-                return index, "error", "", "", msg, "识别超时", ""
-            return index, "error", "", "", msg, "识别失败", ""
-        await vision_cache.set(key, ext.to_dict())
+            try:
+                data = await download_image(
+                    url,
+                    timeout=settings.image_timeout_seconds,
+                    max_bytes=settings.max_image_bytes,
+                    allow_private=settings.allow_private_hosts,
+                )
+            except DownloadError as e:
+                return index, "error", "", "", f"download: {e}", "图片下载失败", ""
+            try:
+                t0 = time.perf_counter()
+                ext = await get_vision_client().extract(data, deadline=deadline)
+                logger.info(
+                    "image=%d deepseek=%dms platform=%s official=%s post_date=%r events=%s poster_chars=%d link_icon=%s markers=%s",
+                    index,
+                    int((time.perf_counter() - t0) * 1000),
+                    ext.platform,
+                    ext.is_official_share,
+                    ext.post_date_text,
+                    [e.get("name") for e in ext.events],
+                    len(ext.poster_text),
+                    ext.link_icon_present,
+                    _fmt_ui_markers(ext.ui_markers),
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.exception("image %s deepseek extract failed", index)
+                msg = f"deepseek: {e}"
+                if isinstance(e, DeepSeekError) and str(e).startswith("timeout"):
+                    return index, "error", "", "", msg, "识别超时", ""
+                return index, "error", "", "", msg, "识别失败", ""
+            payload = ext.to_dict()
+            await vision_cache.set(key, payload)
+            cached = payload
+        finally:
+            if local_future is not None:
+                if not local_future.done():
+                    local_future.set_result(cached)
+                if _inflight_extracts.get(key) is local_future:
+                    _inflight_extracts.pop(key, None)
+            if owned_lock:
+                await vision_cache.release_lock(key)
 
     combined = "\n".join(
         x for x in (ext.caption_text, ext.poster_text, ext.post_date_text) if x
