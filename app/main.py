@@ -49,7 +49,7 @@ logging.getLogger("uvicorn.access").addFilter(_DropHealthzAccessLog())
 
 
 # 规则变更后改此版本号，强制旧缓存失效。
-_RULE_VERSION = "event-calendar-20261226-13"
+_RULE_VERSION = "event-calendar-20261228-15"
 
 
 class VisionCache:
@@ -463,6 +463,8 @@ _PAGE_DATE_PLATFORMS = {"weibo", "kuaishou", "wechat_moments", "wechat", "wechat
 _KS_UI_MARKERS = ("作品列表", "抢首评", "看数据")
 _DY_UI_MARKERS = ("发布了作品", "更多", "1人赞过")
 _DY_UI_STRONG = ("发布了作品", "1人赞过")
+# 微博纠偏专用 UI 标记：时间行“M-D 来自 <手机型号>”的“来自”，配底部/计数类标记
+_WEIBO_UI_MARKERS = ("转发", "阅读", "推广", "微博正文")
 
 
 def _ui_marker_sig(markers: list[dict[str, str]] | None) -> str:
@@ -496,6 +498,34 @@ def _correct_ks_dy_platform(
         if platform is None and not any(k in ui_sig for k in _DY_UI_STRONG):
             return platform
         return "douyin"
+    return platform
+
+
+def _correct_weibo_platform(
+    platform: str | None, ui_markers: list[dict[str, str]] | None
+) -> str | None:
+    """微博平台纠偏：模型把微博误判为 qzone / None 时，凭 ui_markers 的微博 UI 特征纠正。
+
+    微博特征：markers 含「来自」（顶部时间行“M-D 来自 <手机型号>”），并含
+    「转发 / 阅读 / 推广 / 微博正文」之一；若同时存在 QQ空间详情页头「详情」
+    （非 action），不纠正。只认 ui_markers 的 UI 标记，不扫正文/海报文字。
+    """
+    if platform not in (None, "qzone"):
+        return platform
+    ui_sig = _ui_marker_sig(ui_markers)
+    if not ui_sig or "来自" not in ui_sig:
+        return platform
+    if "微博正文" in ui_sig:
+        return "weibo"
+    has_qzone_detail_title = any(
+        re.sub(r"\s+", "", str(m.get("text") or "")) == "详情"
+        and str(m.get("role") or "").lower() != "action"
+        for m in (ui_markers or [])
+    )
+    if has_qzone_detail_title:
+        return platform
+    if any(k in ui_sig for k in _WEIBO_UI_MARKERS):
+        return "weibo"
     return platform
 
 
@@ -558,24 +588,45 @@ def _fmt_ui_markers(markers: list[dict[str, str]] | None) -> str:
 
 
 def _post_date_hit(ext: VisionExtraction, today: date, platform: str | None = None) -> Any | None:
-    """解析页面发布日期：优先 post_date_text；为空/无日期时兜底解析 relative_time_text。
+    """解析页面发布日期：post_date_text → relative_time_text 兜底 → ui_markers 文本兜底。
 
-    兜底只接受「无显式年份的月日/月日+时分」（如 12月25日 12:35、12-25 12:35，常见于
-    当年企业微信/微信朋友圈详情页被模型放进 relative_time_text）；extract_first 对
-    昨天 HH:MM / 今天 HH:MM / 纯 HH:MM / X分钟前 解析不出，自动不采用；带显式年份的
-    文本（如查看器标题 2026年12月22日 16:13）不兜底。
-    微信查看器/图片预览页（无详情证据或存在「详情 >」按钮）不得用 relative 兜底出日期。
+    1) post_date_text 优先（如 2026-10-01 12:35 / 10-1）；
+    2) relative_time_text 兜底只接受「无显式年份的月日/月日+时分」（如 12月25日 12:35、
+       12-25 12:35，常见于当年企业微信/微信朋友圈详情页被模型放进 relative_time_text）；
+       extract_first 对 昨天 HH:MM / 今天 HH:MM / 纯 HH:MM / X分钟前 解析不出，自动不采用；
+    3) ui_markers 文本兜底：模型把日期行只放进 ui_markers 时（如微博顶部时间行
+       “10-1 来自 vivo X300 Pro”），逐条 markers 文本解析日期（跳过带显式年份的文本、
+       跳过查看器顶栏时间标题）。微信查看器/图片预览页（无详情证据或存在「详情 >」按钮）
+       不得用 relative / markers 兜底出日期。
     """
-    hit = extract_first(ext.post_date_text, today=today) if ext.post_date_text else None
-    if hit is None and ext.relative_time_text:
+    def _wechat_viewer_blocked() -> bool:
         detail_title, viewer_btn, comment_box, viewer_title = _wechat_page_flags(ext)
-        if (platform in ("wechat_moments", "wechat") or (platform is None and viewer_title)) and not (
-            (detail_title or comment_box) and not viewer_btn
+        if not (
+            platform in ("wechat_moments", "wechat")
+            or (platform is None and viewer_title)
         ):
-            return None
+            return False
+        return not ((detail_title or comment_box) and not viewer_btn)
+
+    hit = extract_first(ext.post_date_text, today=today) if ext.post_date_text else None
+    if hit is None and ext.relative_time_text and not _wechat_viewer_blocked():
         rel_txt = ext.relative_time_text.strip()
         if not re.search(r"(?:19|20)\d{2}\s*年?|(?:19|20)\d{2}[-/.]", rel_txt):
             hit = extract_first(rel_txt, today=today)
+    if hit is None and ext.ui_markers and not _wechat_viewer_blocked():
+        for m in ext.ui_markers:
+            txt = str(m.get("text") or "").strip()
+            if not txt:
+                continue
+            # 带显式年份的文本（如查看器标题 2026年12月22日 16:13）不作为兜底
+            if re.search(r"(?:19|20)\d{2}\s*年?|(?:19|20)\d{2}[-/.]", txt):
+                continue
+            # 查看器顶栏时间标题（如 12月25日 12:35 / 16:13）不作为兜底
+            if _VIEWER_TITLE_RE.fullmatch(re.sub(r"\s+", "", txt)):
+                continue
+            hit = extract_first(txt, today=today)
+            if hit is not None:
+                break
     return hit
 
 
@@ -847,6 +898,8 @@ async def _check_one_deepseek(
     official_share = bool(ext.is_official_share) or platform == "wechat_official"
     # 抖音/快手纠偏：只认 ui_markers 的 UI 专属标记（不扫正文/海报文字，避免"更多/公开/抢首评"等普通词误纠）
     platform = _correct_ks_dy_platform(platform, ext.ui_markers)
+    # 微博纠偏：模型把微博误判为 qzone / None 时，凭 markers（来自+转发/阅读/推广）纠正
+    platform = _correct_weibo_platform(platform, ext.ui_markers)
     if platform is None and not official_share and combined:
         platform = detect_platform(combined)
 

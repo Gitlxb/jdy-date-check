@@ -40,6 +40,8 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("md_hm", re.compile(r"(?<![0-9])([0-9]{1,2})" + _SEP_HM + r"([0-9]{1,2}?)\s*([0-9]{1,2})\s*[:：]\s*([0-9]{2})(?![0-9])")),
     # 11.26 11:05 / 11.2611:05（抖音竖版水印，必须带时分）
     ("md_dot_hm", re.compile(r"(?<![0-9])([0-9]{1,2})" + _SEP_DOT + r"([0-9]{1,2}?)\s*([0-9]{1,2})\s*[:：]\s*([0-9]{2})(?![0-9])")),
+    # 无年份、无时分的裸月日：10-1 / 10.1 / 10/1 / 01.01 / 1-1（微博/朋友圈常见，放最后）
+    ("md_sep", re.compile(r"(?<![0-9])([0-9]{1,2})\s*[-/.]\s*([0-9]{1,2})(?![0-9])")),
 ]
 
 
@@ -83,7 +85,7 @@ def extract_first(text: str, *, today: date | None = None) -> DateHit | None:
                 if not (0 <= hh <= 23 and 0 <= mm <= 59):
                     continue
                 dt = _yearless(ref, mo, d)
-            else:  # md_cn
+            else:  # md_cn / md_sep
                 mo, d = int(g[0]), int(g[1])
                 dt = _yearless(ref, mo, d)
             if dt is None:
